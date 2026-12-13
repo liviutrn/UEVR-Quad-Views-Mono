@@ -37,7 +37,7 @@ block = hlsl.split('#ifdef DUOVIEW_GOALD_GRID', 1)[1].split('#endif', 1)[0]
 shared = re.findall(r'groupshared\s+float\s+(\w+)\[(\d+)\]', block)
 need(shared == [('GDRow', '4096')], f'goal D groupshared {shared}')
 need('void CSGoalDHistory(' in block and 'void CSConditionM4GH(' in block, 'switch 2 kernels present')
-need('RWTexture2DArray<uint> GDHistory : register(u6);' in block, 'history on the reserved u6 slot')
+need('RWTexture2DArray<uint> GDHistory : register(u6);' in block and 'RWTexture2DArray<uint> GDHistoryAge : register(u7);' in block and 'RWBuffer<uint> GDHistoryStats : register(u8);' in block, 'history u6/u7/u8 slots')
 need('M4FoveaConditioned[uint3(x,row,eye)]' in block, 'switch 3 per-eye slices')
 # Constant buffer unchanged: no new cbuffer members.
 cb = hlsl.split('cbuffer DuoViewM1', 1)[1].split('};', 1)[0]
@@ -76,7 +76,7 @@ need('const bool same_mode=s.type==hist_type && s.jitter_negative==goald_jitter_
      'p.type=hist_type;' in m1 and '(mv_mode ? 16u : 0u)' in m1,
      'history type / jitter sign change starts fresh (R2)')
 need('if (s.fresh_counters) return;' in comp and 's.fresh_counters=false;' in m1, 'counters valid only after a submitted pass (R7)')
-need('if(float(a+1u)<M6PreviousJitter.y) { best=h; bestAge=a; }' in hlsl and 'bestC' not in hlsl,
+need('if(float(a+1u)<M6PreviousJitter.y) { best=dCurr; bestAge=a; }' in hlsl and 'bestC' not in hlsl,
      'age tested per candidate before max (R3)')
 need('if (!goald_hist_active && goald_history_state().have_previous) goald_drop_shared();' in m1, 'history reset when Off')
 need('goald_halo_bg=raster_true && !goald_true_depth;' in m1, 'halo off with true depth')
@@ -99,9 +99,9 @@ need('goald_read_copy_time(*slot);' in ngx and 'ResolveQueryData(goald_ts_heap_.
      'NGX depth/MV copy GPU timestamps, read after slot reuse')
 need('Texture2D<float2> GDMotion : register(t9);' in block and 'abs(float2(c)-s-float2(id.xy))<=radius' in block,
      'MV history: t9 motion, own-motion acceptance test')
-need('GDHistory[uint3(id.xy,5u+2u*parity)]' in block and 'u.Texture2DArray.ArraySize=s.texture->GetDesc().DepthOrArraySize;' in comp
-     and 'need_slices=mv_slices ? 9u : 5u;' in m1 and 't.DepthOrArraySize=UINT16(need_slices);' in m1,
-     'history motion slices 5..8 (allocated only for MV mode, 68_)')
+need('GDHistory[uint3(id.xy,2u+2u*parity)]' in block and 'u.Texture2DArray.ArraySize=s.slices_alloc;' in comp
+     and 'need_slices=mv_slices ? 6u : 2u;' in m1 and 't.DepthOrArraySize=UINT16(need_slices);' in m1,
+     'history motion slices 2..5 (allocated only for MV mode)')
 need('[numthreads(16,16,1)]' in block and '(m1_.m4_columns+15u)/16u,(m1_.m4_rows+15u)/16u' in comp
      and 'GDConfirmRow[(lt.y+k)*GD_HTILE+lt.x]' in block, 'history 16x16 groups + window-max confirm gate (68_)')
 need('goald_bind_motion(device);' in comp and comp.index('goald_bind_motion(device);') < comp.index('cmd->SetComputeRootDescriptorTable(7,m4_table);'),
@@ -110,7 +110,7 @@ need('fine_depth->mv=focus->mv_texture.Get();' in comp_cpp if (comp_cpp := (back
      'caller passes MV with the fine depth (same lease)')
 need('uint32_t goald_motion_source{1};' in cfg and 'requested.goald_motion_source,2u' in cfg, 'motion source default DLSS MVs, sanitized')
 need('if (!mv_mode) {'+chr(10)+'                            std::memcpy(data.m6_view' in m1, 'MV mode keeps its own M6View row 0 (head pose rows only without MVs)')
-need('(m1_.goald_true_depth || m1_.goald_halo_bg || m1_.goald_fast_raster_on || m1_.goald_raster_variant_on) ? m1_.m4g_raster.Get()' in (backend / 'src/mods/vr/DuoViewD3D12.hpp').read_text(encoding='utf-8', errors='replace'), 'fast raster selects the separate m4g_raster PSO (m1_raster DXBC unchanged)')
+need('m4g_raster_off.Get()' in comp and 'PSNativeMainOff(' in native, 'lean Fill=Off PSO wired and present')
 need('[DuoView][GoalD] motion mv_frames=' in comp_cpp, 'MV log line')
 need('m_duo_goald_motion->draw(' in vrcpp and '.goald_motion_limit=m_duo_goald_motion->value()' in vrcpp and
      'current.goald_motion_limit==candidate.goald_motion_limit' in vrcpp, 'head-still limit in the menu')
@@ -149,7 +149,7 @@ need('[branch] if ((SharpenFlags & 8u) != 0u && weight < 1.0)' in native and
 need('[branch] if((M6PreviousRect.y&0x100000u)!=0u) return saturate(base); // warp bypass' in hlsl, 'warp bypass returns the homography base (m4g_raster)')
 need('const uint gsSteps=8u-((M6PreviousRect.y>>(gsFovea ? 12u : 16u))&7u);' in hlsl and 'if(iteration>=gsSteps) break;' in hlsl,
      'fovea / periphery search steps (0 bits = 8 = today)')
-need('const bool gsFovea=all(base>M2Crop.xy) && all(base<M2Crop.zw);' in hlsl, 'fovea test on the homography base')
+need('const bool gsFovea=hi>M2Crop.x && lo<M2Crop.z && base.y>M2Crop.y && base.y<M2Crop.w;' in hlsl, 'fovea test on the warp bracket')
 need('((8u-gs_fovea)<<12u)|((8u-gs_periphery)<<16u)|(goald_warp_bypass ? 0x100000u : 0u)' in m1 and
      '(std::clamp)(goald_fovea_steps,2u,8u)' in m1, 'step bits only on the 4096 path, steps 2..8')
 need('uint32_t goald_fovea_steps{8}, goald_periphery_steps{8};' in cfg and 'uint32_t goald_vrs_rate{};' in cfg and
@@ -169,7 +169,7 @@ need('CSGoalDPPInit' in native and 'CSGoalDPPDown' in native and 'CSGoalDPPPull'
      'Fill=4 push-pull compute + hybrid raster only in goal D; Off native untouched')
 need('if (goald_fill==4u)' in m1 and 'goald_ensure_pp(' in m1 and 'm4g_pp_init' in m1 and 'm4g_pp_pull' in m1,
      'Fill=4 push-pull PSOs and resources')
-need('hd.NumDescriptors = 87;' in comp and 'goald_bind_pp(device);' in comp and 'goald_dispatch_pp(cmd,constants);' in comp and
+need('hd.NumDescriptors = 159;' in comp and 'goald_bind_pp(device);' in comp and 'goald_dispatch_pp(cmd,constants);' in comp and
      comp.index('goald_bind_pp(device);') < comp.index('cmd->SetComputeRootDescriptorTable(7,m4_table);'),
      'Fill=4 heap descriptors and dispatch wiring')
 need('m_duo_goald_hyb_detail->draw(' in vrcpp and 'm_duo_goald_hyb_gate->draw(' in vrcpp and

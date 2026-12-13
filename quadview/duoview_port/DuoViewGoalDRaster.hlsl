@@ -44,6 +44,121 @@ float GDHybridRootRow(float2 base, uint yRow, uint eye) {
         root=lastMid-lastR*(lastMid-prevMid)/(lastR-prevR);
     return saturate(clamp(root,lo,hi));
 }
+// Lean Fill=Off conditioned depth read (hoisted reciprocals, symmetric slice 0).
+float GDReadConditionedOff(float2 uv, uint eye) {
+    const float2 coarseOff=M2Sharpen.w>.5 ? float2(0.0,0.0) : M1Eye.zw;
+    const float2 m1GridF=float2(M1Grid.xy);
+    const float2 invM1Alloc=1.0/float2(max(M1Grid.zw,uint2(1u,1u)));
+    const float2 cCell=clamp((uv+coarseOff)*m1GridF,float2(.5,.5),m1GridF-.5);
+    const float coarse=M1SoftDepth.SampleLevel(LinearClamp,float3(cCell*invM1Alloc,float(eye)),0);
+    [branch] if(M4Flags.x>.5 && M4Grid.x>0u && M4Grid.y>0u) {
+        const float2 invCrop=1.0/max(M2Crop.zw-M2Crop.xy,1.e-6);
+        const float2 local=(uv-M2Crop.xy)*invCrop;
+        if(all(local>0.0) && all(local<1.0)) {
+            const float edge=min(min(local.x,local.y),min(1.0-local.x,1.0-local.y));
+            const float blendW=max(M4Flags.w,.0001);
+            const float2 m4GridF=float2(M4Grid.xy);
+            const float2 invM4Alloc=1.0/float2(max(M4Grid.zw,uint2(1u,1u)));
+            const float2 fCell=clamp(local*m4GridF,float2(.5,.5),m4GridF-.5);
+            const float fovea=M4FoveaSoft.SampleLevel(LinearClamp,float3(fCell*invM4Alloc,0.0),0);
+            if((M6PreviousRect.y&128u)!=0u && edge>=blendW) return fovea;
+            const float t=saturate(edge/blendW);
+            return lerp(coarse,fovea,t*t*(3.0-2.0*t));
+        }
+    }
+    return coarse;
+}
+// Lean Fill=Off warp root solve: bracket-specialized (pureFine / pureCoarse / border),
+// zero per-step divides, F2/F8 bracket-overlap step selection.
+float2 M1PullUvOff(float2 eyeUv, uint eye) {
+    const uint row=3u*eye;
+    const float3 p=float3(eyeUv,1.0);
+    const float w=dot(M1Homography[row+2].xyz,p);
+    const float2 base=float2(dot(M1Homography[row].xyz,p),dot(M1Homography[row+1].xyz,p))/w;
+    float2 uv=base;
+    const float k=M1Eye[eye];
+    [branch] if((M6PreviousRect.y&0x100000u)!=0u) return saturate(base);
+    [branch] if(M1Grid.x>0 && abs(k)>1.e-6) {
+        const float cap=M1Depth.w>0.0 ? 2.0*M1Depth.w : M1Filter.y;
+        const float delta=k*cap;
+        float lo=min(base.x,base.x+delta), hi=max(base.x,base.x+delta);
+        const bool gsFovea=hi>M2Crop.x && lo<M2Crop.z && base.y>M2Crop.y && base.y<M2Crop.w;
+        const uint gsSteps=8u-((M6PreviousRect.y>>(gsFovea ? 12u : 16u))&7u);
+        const float2 coarseOff=M2Sharpen.w>.5 ? float2(0.0,0.0) : M1Eye.zw;
+        const float2 m1GridF=float2(M1Grid.xy);
+        const float2 invM1Alloc=1.0/float2(max(M1Grid.zw,uint2(1u,1u)));
+        const float cY=clamp((base.y+coarseOff.y)*m1GridF.y,.5,m1GridF.y-.5)*invM1Alloc.y;
+        const bool m4On=M4Flags.x>.5 && M4Grid.x>0u && M4Grid.y>0u;
+        const float2 invCrop=1.0/max(M2Crop.zw-M2Crop.xy,1.e-6);
+        const float localY=(base.y-M2Crop.y)*invCrop.y;
+        const float2 m4GridF=float2(M4Grid.xy);
+        const float2 invM4Alloc=1.0/float2(max(M4Grid.zw,uint2(1u,1u)));
+        const float fY=clamp(localY*m4GridF.y,.5,m4GridF.y-.5)*invM4Alloc.y;
+        const float blendW=max(M4Flags.w,.0001);
+        const float invBlendW=1.0/blendW;
+        const float edgeY=min(localY,1.0-localY);
+        const float loLocalX=(lo-M2Crop.x)*invCrop.x;
+        const float hiLocalX=(hi-M2Crop.x)*invCrop.x;
+        const bool fastOn=(M6PreviousRect.y&128u)!=0u;
+        const bool pureFine=fastOn && m4On && edgeY>=blendW && loLocalX>=blendW && hiLocalX<=1.0-blendW;
+        const bool pureCoarse=!m4On || !gsFovea;
+        float rLo=0.0, rHi=0.0, lastMid=0.0, lastR=0.0, prevMid=0.0, prevR=0.0;
+        bool haveLo=false, haveHi=false;
+        [branch] if(pureFine) {
+            [unroll] for(uint iteration=0u;iteration<8u;++iteration) {
+                if(iteration>=gsSteps) break;
+                const float mid=.5*(lo+hi);
+                const float fX=clamp((mid-M2Crop.x)*invCrop.x*m4GridF.x,.5,m4GridF.x-.5)*invM4Alloc.x;
+                const float d=M4FoveaSoft.SampleLevel(LinearClamp,float3(fX,fY,0.0),0);
+                const float r=base.x+k*d-mid;
+                prevMid=lastMid; prevR=lastR; lastMid=mid; lastR=r;
+                if(r>0.0) { lo=mid; rLo=r; haveLo=true; }
+                else      { hi=mid; rHi=r; haveHi=true; }
+            }
+        } else [branch] if(pureCoarse) {
+            [unroll] for(uint iteration=0u;iteration<8u;++iteration) {
+                if(iteration>=gsSteps) break;
+                const float mid=.5*(lo+hi);
+                const float cX=clamp((mid+coarseOff.x)*m1GridF.x,.5,m1GridF.x-.5)*invM1Alloc.x;
+                const float d=M1SoftDepth.SampleLevel(LinearClamp,float3(cX,cY,float(eye)),0);
+                const float r=base.x+k*d-mid;
+                prevMid=lastMid; prevR=lastR; lastMid=mid; lastR=r;
+                if(r>0.0) { lo=mid; rLo=r; haveLo=true; }
+                else      { hi=mid; rHi=r; haveHi=true; }
+            }
+        } else {
+            [unroll] for(uint iteration=0u;iteration<8u;++iteration) {
+                if(iteration>=gsSteps) break;
+                const float mid=.5*(lo+hi);
+                const float cX=clamp((mid+coarseOff.x)*m1GridF.x,.5,m1GridF.x-.5)*invM1Alloc.x;
+                const float coarse=M1SoftDepth.SampleLevel(LinearClamp,float3(cX,cY,float(eye)),0);
+                float d=coarse;
+                const float localX=(mid-M2Crop.x)*invCrop.x;
+                if(localX>0.0 && localX<1.0 && localY>0.0 && localY<1.0) {
+                    const float fX=clamp(localX*m4GridF.x,.5,m4GridF.x-.5)*invM4Alloc.x;
+                    const float fovea=M4FoveaSoft.SampleLevel(LinearClamp,float3(fX,fY,0.0),0);
+                    const float edge=min(min(localX,1.0-localX),edgeY);
+                    if(fastOn && edge>=blendW) d=fovea;
+                    else {
+                        const float t=saturate(edge*invBlendW);
+                        d=lerp(coarse,fovea,t*t*(3.0-2.0*t));
+                    }
+                }
+                const float r=base.x+k*d-mid;
+                prevMid=lastMid; prevR=lastR; lastMid=mid; lastR=r;
+                if(r>0.0) { lo=mid; rLo=r; haveLo=true; }
+                else      { hi=mid; rHi=r; haveHi=true; }
+            }
+        }
+        float root=.5*(lo+hi);
+        if(haveLo && haveHi && rLo-rHi>1.e-9)
+            root=lo+(hi-lo)*rLo/(rLo-rHi);
+        else if(abs(lastR-prevR)>1.e-9)
+            root=lastMid-lastR*(lastMid-prevMid)/(lastR-prevR);
+        uv.x=clamp(root,lo,hi);
+    }
+    return saturate(uv);
+}
 // ---- GOALD_RASTER_BODY
         // ---- Goal D switch 3 "true depth" (Claude, 2026-11-18): inside the fovea
         // the 4096 field has NO ramp, so near objects keep their exact edge and the

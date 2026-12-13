@@ -551,8 +551,40 @@ HYBRID_BLOCK = r'''    // ---- Goal D Fill=4 (Study 93 #6 Tight B+C2+3): WARP ac
         const auto ghb_saved_fine=m21_fine_depth;
         const auto ghb_saved_settings=frame.config.settings;
         const auto ghb_saved_k=m1_geometry.k;
-        m1_geometry.k={.06f,-.06f};
+        m1_geometry.k={-.06f,.06f};
         constexpr UINT HW=256u, HH=144u;
+        auto ghb_upload_tex=[&](UINT tw, UINT th, auto rgb_at) {
+            const auto d=texture(tw,th,DXGI_FORMAT_B8G8R8A8_UNORM,D3D12_RESOURCE_FLAG_NONE);
+            auto tex=resource(g.device.Get(),d,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST);
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{}; UINT64 nb{};
+            g.device->GetCopyableFootprints(&d,0,1,0,&fp,nullptr,nullptr,&nb);
+            auto up=resource(g.device.Get(),buffer(nb),D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
+            void* m{}; check(up->Map(0,&no_reads,&m));
+            for (UINT y=0;y<th;++y) {
+                auto* r=reinterpret_cast<uint8_t*>(m)+y*fp.Footprint.RowPitch;
+                for (UINT x=0;x<tw;++x) {
+                    const auto c=rgb_at(x,y);
+                    r[4*x+0]=c[2]; r[4*x+1]=c[1]; r[4*x+2]=c[0]; r[4*x+3]=255;
+                }
+            }
+            up->Unmap(0,nullptr);
+            D3D12_TEXTURE_COPY_LOCATION from{up.Get(),D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT}; from.PlacedFootprint=fp;
+            D3D12_TEXTURE_COPY_LOCATION to{tex.Get(),D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,{0}};
+            g.cmd->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+            transition(g.cmd.Get(),tex.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+            g.submit_and_wait();
+            keep.push_back(up); keep.push_back(tex);
+            return tex;
+        };
+        const auto ghb_saved_primary=primary;
+        auto ghb_tex_primary=ghb_upload_tex(HW,HH,[](UINT x,UINT y)->std::array<uint8_t,3>{
+            const UINT edge=110u+y/3u;
+            if (x>=edge && x<edge+48u && y>=24u && y<HH-20u) return {220,40,30};
+            const uint8_t stripe=(y/3u)%2u ? 210 : 70;
+            const uint8_t vbar=(x/2u)%2u ? 35 : 0;
+            return {uint8_t(stripe-vbar),uint8_t(60+((x+y)%5u)*35u),uint8_t(240-stripe/2u)};
+        });
+        primary={ghb_tex_primary.Get(),DXGI_FORMAT_B8G8R8A8_UNORM,{0,0,HW,HH},{},lease};
         auto ghb_upload=[&](auto value_at) {
             const auto d=texture(HW,HH,DXGI_FORMAT_R32_TYPELESS,D3D12_RESOURCE_FLAG_NONE);
             auto tex=resource(g.device.Get(),d,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST);
@@ -652,8 +684,51 @@ HYBRID_BLOCK = r'''    // ---- Goal D Fill=4 (Study 93 #6 Tight B+C2+3): WARP ac
             throw std::runtime_error("GoalD Fill=4 hybrid did not activate push-pull pyramid");
         if (ghb_m0_hash==ghb_off_hash || ghb_m3_hash==ghb_off_hash)
             throw std::runtime_error("GoalD Fill=4 hybrid output identical to Off on near foreground");
+        if (ghb_m0_hash==ghb_m1_hash || ghb_m0_hash==ghb_m2_hash || ghb_m0_hash==ghb_m3_hash)
+            throw std::runtime_error("GoalD Fill=4 tap modes produced identical hashes on textured fovea");
         if (ghb_far_off!=ghb_far_hyb)
             throw std::runtime_error("GoalD Fill=4 hybrid altered distant >OFF_M background");
+
+        // Lean Fill=Off PSO parity & F2/F8 border step check.
+        m1_depth={ghb_near.Get(),DXGI_FORMAT_R32_FLOAT,{0,0,HW,HH},{},lease};
+        m21_fine_depth={ghb_near.Get(),DXGI_FORMAT_R32_FLOAT,{0,0,HW,HH},{},lease};
+        frame.config.settings.goald_fill=0u;
+        frame.config.settings.goald_fast_raster=1u;
+        frame.config.settings.goald_fovea_steps=8u;
+        frame.config.settings.goald_periphery_steps=2u;
+        run(*a,false,Route::direct,"GoalD OptPack1: m4g_raster_off active");
+        if (!a->goald_using_off_raster())
+            throw std::runtime_error("GoalD OptPack1: lean m4g_raster_off PSO was not selected");
+
+        // Odd-size (257x145) push-pull pyramid edge-only background test.
+        constexpr UINT OW=257u, OH=145u;
+        auto ghb_odd_depth=[&]() {
+            const auto d=texture(OW,OH,DXGI_FORMAT_R32_TYPELESS,D3D12_RESOURCE_FLAG_NONE);
+            auto tex=resource(g.device.Get(),d,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST);
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{}; UINT64 nb{};
+            g.device->GetCopyableFootprints(&d,0,1,0,&fp,nullptr,nullptr,&nb);
+            fp.Footprint.Format=DXGI_FORMAT_R32_FLOAT;
+            auto up=resource(g.device.Get(),buffer(nb),D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
+            void* m{}; check(up->Map(0,&no_reads,&m));
+            for (UINT y=0;y<OH;++y) {
+                auto* r=reinterpret_cast<float*>(static_cast<uint8_t*>(m)+y*fp.Footprint.RowPitch);
+                for (UINT x=0;x<OW;++x) r[x]=(x<OW-12u && y<OH-10u) ? 2.5f : (1.f/6.f);
+            }
+            up->Unmap(0,nullptr);
+            D3D12_TEXTURE_COPY_LOCATION from{up.Get(),D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT}; from.PlacedFootprint=fp;
+            D3D12_TEXTURE_COPY_LOCATION to{tex.Get(),D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,{0}};
+            g.cmd->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+            transition(g.cmd.Get(),tex.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+            g.submit_and_wait();
+            keep.push_back(up); keep.push_back(tex);
+            return tex;
+        }();
+        m1_depth={ghb_odd_depth.Get(),DXGI_FORMAT_R32_FLOAT,{0,0,OW,OH},{},lease};
+        m21_fine_depth={ghb_odd_depth.Get(),DXGI_FORMAT_R32_FLOAT,{0,0,OW,OH},{},lease};
+        frame.config.settings.goald_fill=4u;
+        run(*a,false,Route::direct,"GoalD OptPack1: odd 257x145 push-pull");
+
+        primary=ghb_saved_primary;
         frame.config.settings=ghb_saved_settings;
         m1_depth=ghb_saved_depth;
         m21_fine_depth=ghb_saved_fine;
