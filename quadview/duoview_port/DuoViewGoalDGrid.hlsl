@@ -341,21 +341,38 @@ void CSConditionM4GVertical(uint3 group:SV_GroupID, uint lane:SV_GroupIndex) {
         GroupMemoryBarrierWithGroupSync();
         [branch] if(pv>0.0) {
             for(uint step=1u;step<h && float(step-1u)*pv<limit;step*=2u) {
-                float next[GD_TILES];
-                [unroll] for(uint t1=0u;t1<GD_TILES;++t1) {
+                const float penalty=float(step)*pv;
+                float4 next0=0.0, next1=0.0;
+                [unroll] for(uint t1=0u;t1<4u;++t1) {
                     const uint y=GD_LANES*t1+lane;
-                    next[t1]=0.0;
                     if(y<h) {
-                        const float penalty=float(step)*pv;
                         const float above=y>=step ? GDRow[y-step]-penalty : 0.0;
                         const float below=y+step<h ? GDRow[y+step]-penalty : 0.0;
-                        next[t1]=max(GDRow[y],max(above,below));
+                        const float v=max(GDRow[y],max(above,below));
+                        if(t1==0u) next0.x=v; else if(t1==1u) next0.y=v; else if(t1==2u) next0.z=v; else next0.w=v;
+                    }
+                }
+                [branch] if(h>2048u) {
+                    [unroll] for(uint t1b=4u;t1b<8u;++t1b) {
+                        const uint y=GD_LANES*t1b+lane;
+                        if(y<h) {
+                            const float above=y>=step ? GDRow[y-step]-penalty : 0.0;
+                            const float below=y+step<h ? GDRow[y+step]-penalty : 0.0;
+                            const float v=max(GDRow[y],max(above,below));
+                            if(t1b==4u) next1.x=v; else if(t1b==5u) next1.y=v; else if(t1b==6u) next1.z=v; else next1.w=v;
+                        }
                     }
                 }
                 GroupMemoryBarrierWithGroupSync();
-                [unroll] for(uint t2=0u;t2<GD_TILES;++t2) {
-                    const uint y=GD_LANES*t2+lane;
-                    if(y<h) GDRow[y]=next[t2];
+                if(lane<h) GDRow[lane]=next0.x;
+                if(512u+lane<h) GDRow[512u+lane]=next0.y;
+                if(1024u+lane<h) GDRow[1024u+lane]=next0.z;
+                if(1536u+lane<h) GDRow[1536u+lane]=next0.w;
+                [branch] if(h>2048u) {
+                    if(2048u+lane<h) GDRow[2048u+lane]=next1.x;
+                    if(2560u+lane<h) GDRow[2560u+lane]=next1.y;
+                    if(3072u+lane<h) GDRow[3072u+lane]=next1.z;
+                    if(3584u+lane<h) GDRow[3584u+lane]=next1.w;
                 }
                 GroupMemoryBarrierWithGroupSync();
             }

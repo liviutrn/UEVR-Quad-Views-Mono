@@ -691,6 +691,32 @@ HYBRID_BLOCK = r'''    // ---- Goal D Fill=4 (Study 93 #6 Tight B+C2+3): WARP ac
             throw std::runtime_error("GoalD Fill=4 hybrid altered distant >OFF_M background");
 
         // Lean Fill=Off PSO parity: compare m4g_raster_off (fast_raster=1, 8/8) vs m1_.raster (fast_raster=0, 8/8).
+        auto ghb_read_stereo=[&]() {
+            transition(g.cmd.Get(),stereo.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            D3D12_TEXTURE_COPY_LOCATION from{stereo.Get(),D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,{0}};
+            D3D12_TEXTURE_COPY_LOCATION to{readback.Get(),D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT}; to.PlacedFootprint=foot;
+            g.cmd->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+            transition(g.cmd.Get(),stereo.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
+            g.submit_and_wait();
+            void* mapped{}; D3D12_RANGE rd{0,static_cast<size_t>(bytes)}; check(readback->Map(0,&rd,&mapped));
+            std::vector<uint8_t> rgb(64u*32u*3u);
+            for (UINT y=0;y<32u;++y) {
+                const auto* row=static_cast<const uint8_t*>(mapped)+y*foot.Footprint.RowPitch;
+                for (UINT x=0;x<64u;++x) {
+                    rgb[(y*64u+x)*3u+0u]=row[x*4u+0u];
+                    rgb[(y*64u+x)*3u+1u]=row[x*4u+1u];
+                    rgb[(y*64u+x)*3u+2u]=row[x*4u+2u];
+                }
+            }
+            readback->Unmap(0,nullptr);
+            return rgb;
+        };
+        auto ghb_max_diff=[](const std::vector<uint8_t>& a_buf, const std::vector<uint8_t>& b_buf) {
+            int md=0;
+            for (size_t idx=0;idx<a_buf.size();++idx)
+                md=(std::max)(md,std::abs(int(a_buf[idx])-int(b_buf[idx])));
+            return md;
+        };
         m1_depth={ghb_near.Get(),DXGI_FORMAT_R32_FLOAT,{0,0,HW,HH},{},lease};
         m21_fine_depth={ghb_near.Get(),DXGI_FORMAT_R32_FLOAT,{0,0,HW,HH},{},lease};
         frame.config.settings.goald_fill=0u;
@@ -701,13 +727,46 @@ HYBRID_BLOCK = r'''    // ---- Goal D Fill=4 (Study 93 #6 Tight B+C2+3): WARP ac
         frame.config.settings.goald_periphery_steps=8u;
         frame.config.settings.goald_fast_raster=0u;
         run(*a,false,Route::direct,"GoalD OptPack1: baseline m1_.raster 8/8");
+        const auto off_base_rgb=ghb_read_stereo();
         const auto off_base_hash=m21_image_hash;
         frame.config.settings.goald_fast_raster=1u;
         run(*a,false,Route::direct,"GoalD OptPack1: m4g_raster_off 8/8");
         if (!a->goald_using_off_raster())
             throw std::runtime_error("GoalD OptPack1: lean m4g_raster_off PSO was not selected");
-        if (m21_image_hash!=off_base_hash)
-            throw std::runtime_error("GoalD OptPack1: m4g_raster_off diverged from baseline m1_.raster");
+        const int unsharp_max_diff=ghb_max_diff(off_base_rgb,ghb_read_stereo());
+        if (unsharp_max_diff>1)
+            throw std::runtime_error("GoalD OptPack1: m4g_raster_off diverged from baseline m1_.raster (unsharpened)");
+
+        frame.config.settings.m2_unlinked_sharpen=true;
+        frame.config.settings.m2_left_sharpen=5.125f;
+        frame.config.settings.m2_right_sharpen=15.5f;
+        frame.config.settings.sharpen_wide=true;
+        frame.config.settings.m23_wide_unlinked=true;
+        frame.config.settings.m23_left_wide=0.5f;
+        frame.config.settings.m23_right_wide=2.5f;
+        frame.config.settings.m24_distance_fade=true;
+        frame.config.settings.m5_left_max=0.05f;
+        frame.config.settings.m5_right_max=0.05f;
+        frame.config.settings.goald_fast_raster=0u;
+        run(*a,false,Route::direct,"GoalD OptPack1: baseline m1_.raster 8/8 sharpened");
+        const auto sharp_base_rgb=ghb_read_stereo();
+        const auto sharp_base_hash=m21_image_hash;
+        frame.config.settings.goald_fast_raster=1u;
+        run(*a,false,Route::direct,"GoalD OptPack1: m4g_raster_off 8/8 sharpened");
+        if (!a->goald_using_off_raster())
+            throw std::runtime_error("GoalD OptPack1: lean m4g_raster_off PSO was not selected (sharpened)");
+        if (sharp_base_hash==off_base_hash)
+            throw std::runtime_error("GoalD OptPack1: sharpen+wide+fade did not change output");
+        const int sharp_max_diff=ghb_max_diff(sharp_base_rgb,ghb_read_stereo());
+        if (sharp_max_diff>1)
+            throw std::runtime_error("GoalD OptPack1: m4g_raster_off diverged from baseline m1_.raster (sharpened)");
+        std::cout<<"GOALD_OFF_PARITY unsharp_max_diff="<<unsharp_max_diff<<" sharp_max_diff="<<sharp_max_diff<<"\n";
+        frame.config.settings.m2_unlinked_sharpen=false;
+        frame.config.settings.sharpen_wide=false;
+        frame.config.settings.m23_wide_unlinked=false;
+        frame.config.settings.m24_distance_fade=false;
+        frame.config.settings.m5_left_max=.10f;
+        frame.config.settings.m5_right_max=.10f;
 
         // Odd-size (257x145) push-pull pyramid edge-only background test.
         constexpr UINT OW=257u, OH=145u;

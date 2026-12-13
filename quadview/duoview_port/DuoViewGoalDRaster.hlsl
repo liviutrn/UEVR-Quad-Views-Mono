@@ -50,7 +50,7 @@ float GDReadConditionedOff(float2 uv, uint eye) {
     const float2 m1GridF=float2(M1Grid.xy);
     const float2 invM1Alloc=1.0/float2(max(M1Grid.zw,uint2(1u,1u)));
     const float2 cCell=clamp((uv+coarseOff)*m1GridF,float2(.5,.5),m1GridF-.5);
-    const float coarse=M1SoftDepth.SampleLevel(LinearClamp,float3(cCell*invM1Alloc,float(eye)),0);
+    float dOut=M1SoftDepth.SampleLevel(LinearClamp,float3(cCell*invM1Alloc,float(eye)),0);
     [branch] if(M4Flags.x>.5 && M4Grid.x>0u && M4Grid.y>0u) {
         const float2 invCrop=1.0/max(M2Crop.zw-M2Crop.xy,1.e-6);
         const float2 local=(uv-M2Crop.xy)*invCrop;
@@ -61,12 +61,11 @@ float GDReadConditionedOff(float2 uv, uint eye) {
             const float2 invM4Alloc=1.0/float2(max(M4Grid.zw,uint2(1u,1u)));
             const float2 fCell=clamp(local*m4GridF,float2(.5,.5),m4GridF-.5);
             const float fovea=M4FoveaSoft.SampleLevel(LinearClamp,float3(fCell*invM4Alloc,0.0),0);
-            if((M6PreviousRect.y&128u)!=0u && edge>=blendW) return fovea;
             const float t=saturate(edge/blendW);
-            return lerp(coarse,fovea,t*t*(3.0-2.0*t));
+            dOut=((M6PreviousRect.y&128u)!=0u && edge>=blendW) ? fovea : lerp(dOut,fovea,t*t*(3.0-2.0*t));
         }
     }
-    return coarse;
+    return dOut;
 }
 // Lean Fill=Off warp root solve: bracket-specialized (pureFine / pureCoarse / border),
 // zero per-step divides, F2/F8 bracket-overlap step selection.
@@ -77,8 +76,7 @@ float2 M1PullUvOff(float2 eyeUv, uint eye) {
     const float2 base=float2(dot(M1Homography[row].xyz,p),dot(M1Homography[row+1].xyz,p))/w;
     float2 uv=base;
     const float k=M1Eye[eye];
-    [branch] if((M6PreviousRect.y&0x100000u)!=0u) return saturate(base);
-    [branch] if(M1Grid.x>0 && abs(k)>1.e-6) {
+    [branch] if((M6PreviousRect.y&0x100000u)==0u && M1Grid.x>0 && abs(k)>1.e-6) {
         const float cap=M1Depth.w>0.0 ? 2.0*M1Depth.w : M1Filter.y;
         const float delta=k*cap;
         float lo=min(base.x,base.x+delta), hi=max(base.x,base.x+delta);

@@ -135,16 +135,22 @@ def native_raster(src):
     src = once(src, fovea_sample, fovea_sample + hybrid_call, 'goal D Fill=4 hybrid fovea call')
     off_fast = r'''
 float3 GDGlamDecode(float3 c) {
-    [branch] if ((SharpenFlags & 4u) == 0u) return c;
-    float3 low = c / 12.92;
-    float3 high = pow(abs(c + 0.055) / 1.055, 2.4);
-    return lerp(low, high, float3(c.r > 0.04045, c.g > 0.04045, c.b > 0.04045));
+    float3 outC = c;
+    [branch] if ((SharpenFlags & 4u) != 0u) {
+        float3 low = c / 12.92;
+        float3 high = pow(abs(c + 0.055) / 1.055, 2.4);
+        outC = lerp(low, high, float3(c.r > 0.04045, c.g > 0.04045, c.b > 0.04045));
+    }
+    return outC;
 }
 float3 GDGlamEncode(float3 c) {
-    [branch] if ((SharpenFlags & 4u) == 0u) return c;
-    float3 low = c * 12.92;
-    float3 high = 1.055 * pow(abs(c), 1.0 / 2.4) - 0.055;
-    return lerp(low, high, float3(c.r > 0.0031308, c.g > 0.0031308, c.b > 0.0031308));
+    float3 outC = c;
+    [branch] if ((SharpenFlags & 4u) != 0u) {
+        float3 low = c * 12.92;
+        float3 high = 1.055 * pow(abs(c), 1.0 / 2.4) - 0.055;
+        outC = lerp(low, high, float3(c.r > 0.0031308, c.g > 0.0031308, c.b > 0.0031308));
+    }
+    return outC;
 }
 float3 GDGlamRead(float2 baseLocal, float2 stepLocal, float2 activeF, float2 invRes, float2 pixelOffset) {
     const float2 texels = clamp(saturate(baseLocal + pixelOffset * stepLocal) * activeF, float2(0.5, 0.5), activeF - 0.5);
@@ -241,8 +247,10 @@ float4 PSNativeMainOff(VertexOut i) : SV_TARGET0 {
     const float2 logicalUv = DuoSourceToLogicalUv(sourceUv);
     const float weight = BlendWeight(logicalUv);
     float4 periphery = float4(0.0, 0.0, 0.0, 1.0);
+    float4 rawPeriphery = periphery;
     [branch] if (weight < 1.0) {
         periphery = PeripheralNativeSource.SampleLevel(LinearClamp, NativePeripheryUV(logicalUv), 0.0);
+        rawPeriphery = periphery;
         if (SeamOptions.x > .5) periphery.rgb = DuoPhase2MatchContext(logicalUv, periphery.rgb);
     }
     float4 result = periphery;
@@ -262,7 +270,9 @@ float4 PSNativeMainOff(VertexOut i) : SV_TARGET0 {
         [branch] if (GlamMaxChange() > 0.0 && (fineSharpen > 0.0 || ((SharpenFlags & 16u) != 0u && wideSharpen > 0.0)))
             fovea.rgb = GDGlamSharpenFused(logicalUv, fovea.rgb, fineSharpen, wideSharpen);
         fovea.rgb = DuoPhase2FocusLift(fovea.rgb, localFovea);
-        result = weight >= 1.0 ? fovea : lerp(periphery, fovea, weight);
+        const float4 blendPeriphery = (SeamOptions.x > .5 && weight < 1.0)
+            ? lerp(rawPeriphery, periphery, DuoB40InwardAnchor(logicalUv)) : periphery;
+        result = weight >= 1.0 ? fovea : lerp(blendPeriphery, fovea, weight);
     }
     return result;
 }
