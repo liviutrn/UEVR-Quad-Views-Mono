@@ -90,8 +90,8 @@ def shader_raster(src):
              '        const bool gsFovea=hi>M2Crop.x && lo<M2Crop.z && base.y>M2Crop.y && base.y<M2Crop.w;\n'
              '        const uint gsSteps=8u-((M6PreviousRect.y>>(gsFovea ? 12u : 16u))&7u);\n'
              '#endif\n')
-    src = once(src, '        bool haveLo=false, haveHi=false;\n',
-               '        bool haveLo=false, haveHi=false;\n' + steps, 'goal D search steps')
+    src = once(src, '        float previousMid=0.0, previousResidual=0.0;\n        bool haveLo=false, haveHi=false;\n',
+               '        float previousMid=0.0, previousResidual=0.0;\n        bool haveLo=false, haveHi=false;\n' + steps, 'goal D search steps')
     loop = '        [unroll] for(uint iteration=0u;iteration<8u;++iteration) {\n'
     return once(src, loop, loop + '#ifdef ' + TAG + '\n            if(iteration>=gsSteps) break;\n#endif\n',
                 'goal D search step limit')
