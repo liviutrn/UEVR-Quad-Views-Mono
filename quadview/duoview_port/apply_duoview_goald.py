@@ -267,7 +267,7 @@ float4 PSNativeMainOff(VertexOut i) : SV_TARGET0 {
     return result;
 }
 '''
-    return src + f'\n#ifdef {TAG}\n{off_fast}#endif\n'
+    return src + f'#ifdef {TAG}\n{off_fast}#endif\n'
 
 
 def strip_goald(src):
