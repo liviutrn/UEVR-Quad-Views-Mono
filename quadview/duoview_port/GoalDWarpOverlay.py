@@ -694,6 +694,9 @@ HYBRID_BLOCK = r'''    // ---- Goal D Fill=4 (Study 93 #6 Tight B+C2+3): WARP ac
         m1_depth={ghb_near.Get(),DXGI_FORMAT_R32_FLOAT,{0,0,HW,HH},{},lease};
         m21_fine_depth={ghb_near.Get(),DXGI_FORMAT_R32_FLOAT,{0,0,HW,HH},{},lease};
         frame.config.settings.goald_fill=0u;
+        frame.config.settings.sharp_periphery=false;
+        frame.config.settings.diagnostic_view=0u;
+        frame.config.settings.debug_border=false;
         frame.config.settings.goald_fovea_steps=8u;
         frame.config.settings.goald_periphery_steps=8u;
         frame.config.settings.goald_fast_raster=0u;
