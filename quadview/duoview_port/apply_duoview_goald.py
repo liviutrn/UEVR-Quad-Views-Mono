@@ -57,7 +57,8 @@ def shader_raster(src):
     helper, body = body.split('// ---- GOALD_RASTER_BODY\n')
     src = once(src, '\nfloat2 M1PullUv(', f'\n#ifdef {TAG}\n{helper}#endif\nfloat2 M1PullUv(', 'goal D raster helper')
     anchor = '        uv.x=clamp(root,lo,hi);\n'
-    src = once(src, anchor, anchor + f'#ifdef {TAG}\n{body}#endif\n', 'goal D raster root choice')
+    target = anchor + '        const bool inCrop='
+    src = once(src, target, anchor + f'#ifdef {TAG}\n{body}#endif\n        const bool inCrop=', 'goal D raster root choice')
     # Fast raster (flag 128, 2026-11-19, #377 log: raster 5-5.8 ms of ~6 ms): the warp solve
     # calls M1ReadConditionedEye 8+ times per output pixel; fully inside the fovea (blend 1)
     # the coarse read is discarded by lerp(coarse,fovea,1), so read only the fovea field.
@@ -86,13 +87,15 @@ def shader_raster(src):
     src = once(src, '    const float k=M1Eye[eye];\n' + solve,
                '    const float k=M1Eye[eye];\n' + bypass + solve, 'goal D warp bypass')
     steps = ('#ifdef ' + TAG + '\n'
-             '        const bool gsFovea=all(base>M2Crop.xy) && all(base<M2Crop.zw);\n'
+             '        const bool gsFovea=hi>M2Crop.x && lo<M2Crop.z && base.y>M2Crop.y && base.y<M2Crop.w;\n'
              '        const uint gsSteps=8u-((M6PreviousRect.y>>(gsFovea ? 12u : 16u))&7u);\n'
              '#endif\n')
-    src = once(src, '        bool haveLo=false, haveHi=false;\n',
-               '        bool haveLo=false, haveHi=false;\n' + steps, 'goal D search steps')
+    src = once(src, '        float previousMid=0.0, previousResidual=0.0;\n        bool haveLo=false, haveHi=false;\n',
+               '        float previousMid=0.0, previousResidual=0.0;\n        bool haveLo=false, haveHi=false;\n' + steps, 'goal D search steps')
     loop = '        [unroll] for(uint iteration=0u;iteration<8u;++iteration) {\n'
-    return once(src, loop, loop + '#ifdef ' + TAG + '\n            if(iteration>=gsSteps) break;\n#endif\n',
+    target_loop = loop + '            const float mid=0.5*(lo+hi);\n'
+    return once(src, target_loop,
+                loop + '#ifdef ' + TAG + '\n            if(iteration>=gsSteps) break;\n#endif\n            const float mid=0.5*(lo+hi);\n',
                 'goal D search step limit')
 
 
@@ -129,7 +132,152 @@ def native_raster(src):
         '        [branch] if (DebugViewMode == 0 && M2Sharpen.z <= .5)\n'
         '            fovea.rgb = GDHybridFoveaColor(outputUv, i.pos.x >= OutputSize.x ? 1u : 0u, sourceUv, fovea.rgb);\n'
         '#endif\n')
-    return once(src, fovea_sample, fovea_sample + hybrid_call, 'goal D Fill=4 hybrid fovea call')
+    src = once(src, fovea_sample, fovea_sample + hybrid_call, 'goal D Fill=4 hybrid fovea call')
+    off_fast = r'''
+float3 GDGlamDecode(float3 c) {
+    float3 outC = c;
+    [branch] if ((SharpenFlags & 4u) != 0u) {
+        float3 low = c / 12.92;
+        float3 high = pow(abs(c + 0.055) / 1.055, 2.4);
+        outC = lerp(low, high, float3(c.r > 0.04045, c.g > 0.04045, c.b > 0.04045));
+    }
+    return outC;
+}
+float3 GDGlamEncode(float3 c) {
+    float3 outC = c;
+    [branch] if ((SharpenFlags & 4u) != 0u) {
+        float3 low = c * 12.92;
+        float3 high = 1.055 * pow(abs(c), 1.0 / 2.4) - 0.055;
+        outC = lerp(low, high, float3(c.r > 0.0031308, c.g > 0.0031308, c.b > 0.0031308));
+    }
+    return outC;
+}
+float3 GDGlamRead(float2 baseLocal, float2 stepLocal, float2 activeF, float2 invRes, float2 pixelOffset) {
+    const float2 texels = clamp(saturate(baseLocal + pixelOffset * stepLocal) * activeF, float2(0.5, 0.5), activeF - 0.5);
+    return GDGlamDecode(SourceAtlas.SampleLevel(LinearClamp, texels * invRes, 0.0).rgb);
+}
+float3 GDGlamSharpenFused(float2 logicalUv, float3 center, float fineStr, float wideStr) {
+    const float2 invCropUv = 1.0 / max(CropUv.zw - CropUv.xy, 1.e-6);
+    const float2 baseLocal = (logicalUv - CropUv.xy) * invCropUv;
+    const float2 stepLocal = (1.0 / max(float2(OutputSize), float2(1.0, 1.0))) * invCropUv;
+    const float2 activeF = float2(FoveaRect.zw);
+    const float2 invRes = 1.0 / max(float2(NativeFoveaDimensions), float2(1.0, 1.0));
+    const float3 cOrig = GDGlamDecode(center);
+    const float maxChg = max(0.00001, GlamMaxChange());
+    float3 cAcc = cOrig;
+    [branch] if (fineStr > 0.0) {
+        const bool bigger = (SharpenFlags & 2u) != 0u;
+        const float radius = bigger ? 1.4 : 0.5;
+        const float3 ne = GDGlamRead(baseLocal, stepLocal, activeF, invRes, float2( radius,  radius));
+        const float3 sw = GDGlamRead(baseLocal, stepLocal, activeF, invRes, float2(-radius, -radius));
+        const float3 se = GDGlamRead(baseLocal, stepLocal, activeF, invRes, float2( radius, -radius));
+        const float3 nw = GDGlamRead(baseLocal, stepLocal, activeF, invRes, float2(-radius,  radius));
+        float3 smoothed = (ne + nw) + (se + sw);
+        smoothed = bigger ? clamp((smoothed + cOrig) / 5.0, cOrig * 0.5, cOrig * 2.0)
+                          : clamp((smoothed - cOrig) / 3.0, cOrig * 0.5, cOrig * 2.0);
+        smoothed = min(smoothed, 1.0);
+        float edgeRatio = 0.0;
+        if ((SharpenFlags & 1u) != 0u) {
+            const float dy = dot(kGlamLuma, abs((ne + nw) - (se + sw)));
+            const float dx = dot(kGlamLuma, abs((ne + se) - (nw + sw)));
+            const bool horizontal = dy > dx;
+            float3 n2 = horizontal ? (ne + nw) : (ne + se);
+            float3 s2 = horizontal ? (se + sw) : (nw + sw);
+            if (bigger) { n2 *= 0.5; s2 *= 0.5; }
+            else { n2 -= cOrig; s2 -= cOrig; }
+            const float2 west = horizontal ? float2(-3.5, 0.0) : float2(0.0, 3.5);
+            const float2 east = horizontal ? float2( 3.5, 0.0) : float2(0.0,-3.5);
+            const float3 ww = GDGlamRead(baseLocal, stepLocal, activeF, invRes, west);
+            const float3 ee = GDGlamRead(baseLocal, stepLocal, activeF, invRes, east);
+            const float3 d1 = abs((ww - n2) - (ee - s2));
+            const float3 d2 = abs((ee - n2) - (ww - s2));
+            const float3 totalDiff = d1 + d2 + 0.00004;
+            const float3 maxDiff = max(d1, d2) + 0.00001 - SharpenFXAABias * sqrt(max(smoothed, 0.0));
+            edgeRatio = max(2.0 * dot(kGlamLuma, maxDiff / totalDiff) - 1.0, 0.0);
+        }
+        const float3 diffRGB = 2.0 * cOrig + (ne + nw + se + sw)
+                             - 3.0 * (max(max(ne, nw), max(se, sw)) + min(min(ne, nw), min(se, sw)));
+        const float diff = dot(kGlamLuma, diffRGB);
+        float3 possible = min(smoothed, cOrig * 0.5);
+        possible = min(possible, 1.0 - max(smoothed, cOrig));
+        possible = clamp(possible, 0.00001, maxChg);
+        float3 change = diff / (1.0 / max(fineStr, 0.00001) + abs(diff) / possible);
+        if ((SharpenFlags & 1u) != 0u) change *= (1.0 - edgeRatio);
+        cAcc += change;
+    }
+    [branch] if ((SharpenFlags & 16u) != 0u && wideStr > 0.0) {
+        const float radius = 2.1;
+        const float3 ne = GDGlamRead(baseLocal, stepLocal, activeF, invRes, float2( radius,  radius));
+        const float3 nw = GDGlamRead(baseLocal, stepLocal, activeF, invRes, float2(-radius,  radius));
+        const float3 se = GDGlamRead(baseLocal, stepLocal, activeF, invRes, float2( radius, -radius));
+        const float3 sw = GDGlamRead(baseLocal, stepLocal, activeF, invRes, float2(-radius, -radius));
+        const float3 around = ne + nw + se + sw;
+        const float3 smoothC = min(clamp((around + cOrig) / 5.0, cOrig * 0.5, cOrig * 2.0), 1.0);
+        const float dy = dot(kGlamLuma, abs((ne + nw) - (se + sw)));
+        const float dx = dot(kGlamLuma, abs((ne + se) - (nw + sw)));
+        const bool horizontal = dy > dx;
+        const float3 n2 = (horizontal ? (ne + nw) : (ne + se)) * 0.5;
+        const float3 s2 = (horizontal ? (se + sw) : (nw + sw)) * 0.5;
+        const float2 west = horizontal ? float2(-5.25, 0.0) : float2(0.0, 5.25);
+        const float2 east = -west;
+        const float3 ww = GDGlamRead(baseLocal, stepLocal, activeF, invRes, west);
+        const float3 ee = GDGlamRead(baseLocal, stepLocal, activeF, invRes, east);
+        const float3 d1 = abs((ww - n2) - (ee - s2));
+        const float3 d2 = abs((ee - n2) - (ww - s2));
+        const float3 total = d1 + d2 + 0.00004;
+        const float3 maximum = max(d1, d2) + 0.00001 - SharpenFXAABias * sqrt(max(smoothC, 0.0));
+        const float guard = max(2.0 * dot(kGlamLuma, maximum / total) - 1.0, 0.0);
+        const float3 difference = 2.0 * cOrig + around
+                                - 3.0 * (max(max(ne, nw), max(se, sw)) + min(min(ne, nw), min(se, sw)));
+        const float detail = dot(kGlamLuma, difference);
+        float3 possible = min(smoothC, cOrig * 0.5);
+        possible = min(possible, 1.0 - max(smoothC, cOrig));
+        possible = clamp(possible, 0.00001, maxChg);
+        const float3 change = detail / (1.0 / max(wideStr, 0.00001) + abs(detail) / possible);
+        cAcc += change * (1.0 - guard);
+    }
+    return GDGlamEncode(saturate(cAcc));
+}
+float4 PSNativeMainOff(VertexOut i) : SV_TARGET0 {
+    float2 outputPixel = i.pos.xy;
+    if (outputPixel.x >= OutputSize.x) outputPixel.x -= OutputSize.x;
+    const float2 outputUv = outputPixel / float2(OutputSize);
+    const uint eye = i.pos.x >= OutputSize.x ? 1u : 0u;
+    const float2 sourceUv = M1PullUvOff(outputUv, eye);
+    const float2 logicalUv = DuoSourceToLogicalUv(sourceUv);
+    const float weight = BlendWeight(logicalUv);
+    float4 periphery = float4(0.0, 0.0, 0.0, 1.0);
+    float4 rawPeriphery = periphery;
+    [branch] if (weight < 1.0) {
+        periphery = PeripheralNativeSource.SampleLevel(LinearClamp, NativePeripheryUV(logicalUv), 0.0);
+        rawPeriphery = periphery;
+        if (SeamOptions.x > .5) periphery.rgb = DuoPhase2MatchContext(logicalUv, periphery.rgb);
+    }
+    float4 result = periphery;
+    [branch] if (weight > 0.0) {
+        const float2 localFovea = (logicalUv - CropUv.xy) / (CropUv.zw - CropUv.xy);
+        float4 fovea = SourceAtlas.SampleLevel(LinearClamp, NativeSampleUV(localFovea, FoveaRect.zw, NativeFoveaDimensions), 0.0);
+        const bool rightEye = eye != 0u;
+        GlamEyeMaxChange = rightEye ? M5Sharpen.y : M5Sharpen.x;
+        float fineSharpen = rightEye ? M2Sharpen.y : M2Sharpen.x;
+        float wideSharpen = rightEye ? M23Wide.y : M23Wide.x;
+        [branch] if (M24Fade.x > M24Fade.y && M1Grid.x > 0u) {
+            const float D = GDReadConditionedOff(sourceUv, eye);
+            const float t = smoothstep(M24Fade.y, M24Fade.x, D);
+            fineSharpen *= lerp(M24Fade.z, 1.0, t);
+            wideSharpen *= lerp(M24Fade.w, 1.0, t);
+        }
+        [branch] if (GlamMaxChange() > 0.0 && (fineSharpen > 0.0 || ((SharpenFlags & 16u) != 0u && wideSharpen > 0.0)))
+            fovea.rgb = GDGlamSharpenFused(logicalUv, fovea.rgb, fineSharpen, wideSharpen);
+        fovea.rgb = DuoPhase2FocusLift(fovea.rgb, localFovea);
+        const float4 blendPeriphery = (SeamOptions.x > .5 && weight < 1.0)
+            ? lerp(rawPeriphery, periphery, DuoB40InwardAnchor(logicalUv)) : periphery;
+        result = weight >= 1.0 ? fovea : lerp(blendPeriphery, fovea, weight);
+    }
+    return result;
+}
+'''
+    return src + f'#ifdef {TAG}\n{off_fast}#endif\n'
 
 
 def strip_goald(src):
@@ -167,7 +315,9 @@ M1_MEMBERS = r'''    ComPtr<ID3D12Resource> m4_depth;
     ComPtr<ID3D12PipelineState> m4g_condition, m4g_vertical;
     ComPtr<ID3D12Resource> m4_depth_hi;
     bool m4_hi_active{};
-    uint32_t m4_hi_generation{};
+    uint32_t m4_hi_generation{}, m4_lo_generation{};
+    uint32_t m4_hi_w{}, m4_hi_h{}, m4_hi_slices{}, m4_hi_shrink_frames{};
+    void* constants_mapped_{};
     // 0 none/1024, 1 needs Stereo V2 depth policy, 2 pipeline missing,
     // 3 GPU allocation failed, 4 M4 fovea depth grid off or no fine depth
     uint32_t goald_grid_reason{};
@@ -176,26 +326,48 @@ M1_MEMBERS = r'''    ComPtr<ID3D12Resource> m4_depth;
         if (ns>=0. && ns<1.e9) { goald_m4_gpu_ns+=uint64_t(ns); ++goald_m4_gpu_samples; }
     }
     ID3D12Resource* m4_field() const { return m4_hi_active && m4_depth_hi ? m4_depth_hi.Get() : m4_depth.Get(); }
-    uint32_t m4_field_key() const { return m4_hi_active && m4_depth_hi ? (m4_hi_generation<<1u)|1u : 0u; }
-    bool goald_ensure_field(ID3D12Device* device, uint32_t fw, uint32_t fh) {
-        const uint32_t need_w=(std::min)(goald_grid_limit,(fw+127u)&~127u);
-        const uint32_t need_h=(std::min)(goald_grid_limit,(fh+127u)&~127u);
-        uint32_t w=need_w, h=need_h;
-        if (m4_depth_hi) {
-            const auto d=m4_depth_hi->GetDesc();
-            if (d.Width>=need_w && d.Height>=need_h) return true;
-            w=(std::max)(uint32_t(d.Width),need_w); h=(std::max)(d.Height,need_h);
-        }
-        // This M1Resources belongs to one fenced XR command slot that has retired
-        // before it records again, and the compositor rewrites this slot's t8/u5
-        // descriptors (new m4_hi_generation) before any use: release is safe.
-        m4_depth_hi.Reset();
+    uint32_t m4_field_key() const {
+        if (m4_hi_active && m4_depth_hi) return (m4_hi_generation<<1u)|1u;
+        if (m4_depth && m4_lo_generation) return (m4_lo_generation<<1u);
+        return 0u;
+    }
+    bool goald_ensure_m4_lo(ID3D12Device* device) {
+        if (m4_depth) return true;
         D3D12_HEAP_PROPERTIES heap{};
         heap.CreationNodeMask=heap.VisibleNodeMask=1;
         heap.Type=D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC t{};
         t.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        t.Width=w; t.Height=h; t.DepthOrArraySize=3; t.MipLevels=1; // slices 0/1 per eye (switch 3), 2 raw seed (switch 4 halo at background depth)
+        t.Width=grid_limit; t.Height=grid_limit; t.DepthOrArraySize=2; t.MipLevels=1;
+        t.Format=DXGI_FORMAT_R32_FLOAT; t.SampleDesc.Count=1;
+        t.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (FAILED(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&t,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,nullptr,IID_PPV_ARGS(&m4_depth)))) {
+            m4_depth.Reset();
+            return false;
+        }
+        ++m4_lo_generation;
+        return true;
+    }
+    bool goald_ensure_field(ID3D12Device* device, uint32_t fw, uint32_t fh, uint32_t need_slices) {
+        const uint32_t need_w=(std::min)(goald_grid_limit,(fw+127u)&~127u);
+        const uint32_t need_h=(std::min)(goald_grid_limit,(fh+127u)&~127u);
+        uint32_t w=need_w, h=need_h;
+        if (m4_depth_hi) {
+            if (m4_hi_w>=need_w && m4_hi_h>=need_h) {
+                if (m4_hi_slices==need_slices) { m4_hi_shrink_frames=0u; return true; }
+                if (m4_hi_slices>need_slices && ++m4_hi_shrink_frames<60u) return true;
+            }
+            w=(std::max)(m4_hi_w,need_w); h=(std::max)(m4_hi_h,need_h);
+        }
+        m4_depth_hi.Reset();
+        m4_hi_w=m4_hi_h=m4_hi_slices=m4_hi_shrink_frames=0u;
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.CreationNodeMask=heap.VisibleNodeMask=1;
+        heap.Type=D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC t{};
+        t.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        t.Width=w; t.Height=h; t.DepthOrArraySize=UINT16(need_slices); t.MipLevels=1;
         t.Format=DXGI_FORMAT_R32_FLOAT; t.SampleDesc.Count=1;
         t.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         if (FAILED(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&t,
@@ -204,6 +376,7 @@ M1_MEMBERS = r'''    ComPtr<ID3D12Resource> m4_depth;
             return false;
         }
         m4_depth_hi->SetName(L"DuoView::GoalDFoveaField4096");
+        m4_hi_w=w; m4_hi_h=h; m4_hi_slices=need_slices;
         ++m4_hi_generation;
         return true;
     }
@@ -222,10 +395,11 @@ M1_MEMBERS = r'''    ComPtr<ID3D12Resource> m4_depth;
     // Assumption (R1/R6, documented, not fence-proven): all XR slots submit on the
     // game's one direct queue in recording order, fewer than 16 slots in flight.
     struct GoalDHistoryShared {
-        ComPtr<ID3D12Resource> texture;
+        ComPtr<ID3D12Resource> texture, age_tex, stats_buf;
         std::vector<std::pair<uint64_t,ComPtr<ID3D12Resource>>> retired;
         ID3D12Device* device{};
-        uint32_t generation{}, parity{}, type{};
+        DXGI_FORMAT age_fmt{DXGI_FORMAT_R32_UINT};
+        uint32_t generation{}, parity{}, type{}, w_alloc{}, h_alloc{}, slices_alloc{}, mv_shrink_frames{};
         uint64_t commits{};
         uint64_t record_seq{}; // review #373 F1: sequence of the latest recorded history pass
         uint64_t epoch{};      // review #373 F4: bumped on every drop; older counter readbacks are ignored
@@ -239,16 +413,18 @@ M1_MEMBERS = r'''    ComPtr<ID3D12Resource> m4_depth;
     static GoalDHistoryShared& goald_history_state() { static GoalDHistoryShared s; return s; }
     ComPtr<ID3D12PipelineState> m4g_history, m4g_condition_h;
     ComPtr<ID3D12PipelineState> m4g_raster; // switch 3 true depth: front-most root in the fovea
+    ComPtr<ID3D12PipelineState> m4g_raster_off; // lean Fill=Off raster PSO
+    bool goald_last_off_raster_{};
     ComPtr<ID3D12PipelineState> m4g_pp_init, m4g_pp_down, m4g_pp_pull; // Fill=4 (Study 93) push-pull pyramid
-    static constexpr uint32_t goald_pp_max_mips = 7u;
+    static constexpr uint32_t goald_pp_max_mips = 10u;
     ComPtr<ID3D12Resource> m4g_pp_down_tex, m4g_pp_pull_tex;
     bool goald_hybrid_active{};
-    uint32_t goald_pp_w{}, goald_pp_h{}, goald_pp_mips{}, goald_pp_generation{};
+    uint32_t goald_pp_w{}, goald_pp_h{}, goald_pp_mips{}, goald_pp_generation{}, goald_pp_idle_frames{};
     bool goald_ensure_pp(ID3D12Device* device, uint32_t gw, uint32_t gh) {
         const uint32_t pw=(std::clamp)(gw>1024u ? (gw+1u)/2u : gw,16u,1024u);
         const uint32_t ph=(std::clamp)(gh>1024u ? (gh+1u)/2u : gh,16u,1024u);
         uint32_t mips=1u;
-        while (mips<goald_pp_max_mips && (std::min)(pw>>mips,ph>>mips)>=4u) ++mips;
+        while (mips<goald_pp_max_mips && ((pw>>(mips-1u))>1u || (ph>>(mips-1u))>1u)) ++mips;
         mips=(std::max)(mips,2u);
         if (m4g_pp_down_tex && m4g_pp_pull_tex && goald_pp_w==pw && goald_pp_h==ph && goald_pp_mips==mips) return true;
         m4g_pp_down_tex.Reset(); m4g_pp_pull_tex.Reset();
@@ -310,10 +486,45 @@ M1_MEMBERS = r'''    ComPtr<ID3D12Resource> m4_depth;
     bool goald_ensure_history(ID3D12Device* device, uint32_t fw, uint32_t fh, bool mv_slices) {
         auto& s=goald_history_state();
         const uint32_t need_w=(fw+127u)&~127u, need_h=(fh+127u)&~127u;
-        const uint32_t need_slices=mv_slices ? 9u : 5u;
-        if (s.texture && s.device==device) {
-            const auto d=s.texture->GetDesc();
-            if (d.Width>=need_w && d.Height>=need_h && d.DepthOrArraySize>=need_slices) return true;
+        const uint32_t need_slices=mv_slices ? 6u : 2u;
+        if (s.device!=device) {
+            s.texture.Reset(); s.age_tex.Reset(); s.stats_buf.Reset(); s.retired.clear();
+            s.w_alloc=s.h_alloc=s.slices_alloc=s.mv_shrink_frames=0u;
+            D3D12_FEATURE_DATA_D3D12_OPTIONS opts{};
+            s.age_fmt=(SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS,&opts,sizeof(opts))) &&
+                       opts.TypedUAVLoadAdditionalFormats) ? DXGI_FORMAT_R8_UINT : DXGI_FORMAT_R32_UINT;
+            s.device=device;
+        }
+        if (!s.stats_buf) {
+            D3D12_HEAP_PROPERTIES hp{}; hp.CreationNodeMask=hp.VisibleNodeMask=1; hp.Type=D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC b{}; b.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER; b.Width=256;
+            b.Height=b.DepthOrArraySize=b.MipLevels=1; b.SampleDesc.Count=1;
+            b.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR; b.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (FAILED(device->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&b,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(&s.stats_buf)))) {
+                s.stats_buf.Reset(); return false;
+            }
+            s.stats_buf->SetName(L"DuoView::GoalDHistoryStats");
+            ++s.generation;
+        }
+        const bool size_ok=s.texture && s.age_tex && s.w_alloc>=need_w && s.h_alloc>=need_h;
+        if (size_ok) {
+            if (s.slices_alloc==need_slices) { s.mv_shrink_frames=0u; return true; }
+            if (s.slices_alloc>need_slices && ++s.mv_shrink_frames<120u) return true;
+        }
+        const uint32_t alloc_w=(std::max)(s.w_alloc,need_w), alloc_h=(std::max)(s.h_alloc,need_h);
+        if (!s.age_tex || s.w_alloc<alloc_w || s.h_alloc<alloc_h) {
+            if (s.age_tex) s.retired.emplace_back(s.commits,std::move(s.age_tex));
+            D3D12_HEAP_PROPERTIES heap{}; heap.CreationNodeMask=heap.VisibleNodeMask=1; heap.Type=D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC ta{};
+            ta.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            ta.Width=alloc_w; ta.Height=alloc_h; ta.DepthOrArraySize=2; ta.MipLevels=1;
+            ta.Format=s.age_fmt; ta.SampleDesc.Count=1; ta.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (FAILED(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&ta,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(&s.age_tex)))) {
+                s.age_tex.Reset(); return false;
+            }
+            s.age_tex->SetName(L"DuoView::GoalDFoveaDepthAge");
         }
         if (s.texture) s.retired.emplace_back(s.commits,std::move(s.texture));
         D3D12_HEAP_PROPERTIES heap{};
@@ -321,7 +532,7 @@ M1_MEMBERS = r'''    ComPtr<ID3D12Resource> m4_depth;
         heap.Type=D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC t{};
         t.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        t.Width=need_w; t.Height=need_h; t.DepthOrArraySize=UINT16(need_slices); t.MipLevels=1; // + slices 5..8: per-parity motion (MV mode only)
+        t.Width=alloc_w; t.Height=alloc_h; t.DepthOrArraySize=UINT16(need_slices); t.MipLevels=1;
         t.Format=DXGI_FORMAT_R32_UINT; t.SampleDesc.Count=1;
         t.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         if (FAILED(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&t,
@@ -330,8 +541,9 @@ M1_MEMBERS = r'''    ComPtr<ID3D12Resource> m4_depth;
             return false;
         }
         s.texture->SetName(L"DuoView::GoalDFoveaDepthHistory");
-        s.device=device; ++s.generation; s.have_previous=false;
-        s.fresh_counters=true; // new texture: the first dispatch's counters are undefined
+        s.w_alloc=alloc_w; s.h_alloc=alloc_h; s.slices_alloc=need_slices; s.mv_shrink_frames=0u;
+        ++s.generation; s.have_previous=false;
+        s.fresh_counters=true;
         return true;
     }
     // Provisional history record of this frame (committed by goald_commit_history).
@@ -412,6 +624,8 @@ M1_PSO = r'''        if(FAILED(device->CreateComputePipelineState(&compute,IID_P
             auto gd_graphics=graphics;
             gd_graphics.PS={m4g_raster_bytecode,sizeof(m4g_raster_bytecode)};
             if(FAILED(device->CreateGraphicsPipelineState(&gd_graphics,IID_PPV_ARGS(&m4g_raster)))) m4g_raster.Reset();
+            gd_graphics.PS={m4g_raster_off_bytecode,sizeof(m4g_raster_off_bytecode)};
+            if(FAILED(device->CreateGraphicsPipelineState(&gd_graphics,IID_PPV_ARGS(&m4g_raster_off)))) m4g_raster_off.Reset();
         }
         compute.CS={m4g_history_bytecode,sizeof(m4g_history_bytecode)};
         if(FAILED(device->CreateComputePipelineState(&compute,IID_PPV_ARGS(&m4g_history)))) m4g_history.Reset();
@@ -440,11 +654,16 @@ M1_PSO = r'''        if(FAILED(device->CreateComputePipelineState(&compute,IID_P
 M1_FIELD_CHOICE = r'''            const float fw=float(focus->rect[2]), fh=float(focus->rect[3]);
             // Goal D switch 1 (default 1024 = unchanged baseline field and PSOs).
             goald_grid_reason=0u;
+            const uint32_t need_slices=(goald_fill==3u || goald_fill==4u) ? 3u : (goald_one_sided!=0u ? 2u : 1u);
             if(depth_grid>=4096u) {
                 if(edge_reach_px<10.f || m3_edges) goald_grid_reason=1u; // not Stereo V2 depth policy
                 else if(!m4g_condition || !m4g_vertical) goald_grid_reason=2u;
-                else if(!goald_ensure_field(device,focus->rect[2],focus->rect[3])) goald_grid_reason=3u;
+                else if(!goald_ensure_field(device,focus->rect[2],focus->rect[3],need_slices)) goald_grid_reason=3u;
                 else m4_hi_active=true;
+            }
+            if (!m4_hi_active && !goald_ensure_m4_lo(device)) {
+                depth_lease.reset(); fovea_depth_lease.reset();
+                return false;
             }
             const auto field=m4_field()->GetDesc();
 '''
@@ -466,9 +685,12 @@ M1_GOALD_FRAME = r'''        // ---- Goal D switches 2-4 + jitter direction (409
         goald_vrs_fovea_ok=false;
         if (goald_vrs && data.m2_crop[2]>data.m2_crop[0] && data.m2_crop[3]>data.m2_crop[1]) {
             const float cap=data.depth[3]>0.f ? 2.f*data.depth[3] : data.filter[1];
+            const bool signed_vrs=(goald_fill==0u && goald_one_sided==0u && !goald_warp_bypass);
             bool ok=std::isfinite(cap);
             for (int e=0; e<2 && ok; ++e) {
-                const float reach=std::abs(data.eye[e]*cap); // farthest root from its homography base (uv)
+                const double delta=double(data.eye[e])*double(cap);
+                const double pad_lo=signed_vrs ? (std::max)(delta,0.0) : std::abs(delta);
+                const double pad_hi=signed_vrs ? (std::max)(-delta,0.0) : std::abs(delta);
                 const auto& H=data.homography;
                 const int r=3*e;
                 const double a=H[r][0], b=H[r][1], c=H[r][2], d=H[r+1][0], f=H[r+1][1], g=H[r+1][2],
@@ -480,7 +702,7 @@ M1_GOALD_FRAME = r'''        // ---- Goal D switches 2-4 + jitter direction (409
                                        {(d*i-f*h)/det,(b*h-a*i)/det,(a*f-b*d)/det}};
                 float x0=1.e9f, y0=1.e9f, x1=-1.e9f, y1=-1.e9f;
                 for (int cx=0; cx<2; ++cx) for (int cy=0; cy<2; ++cy) {
-                    const double sx=cx ? double(data.m2_crop[2])+reach : double(data.m2_crop[0])-reach;
+                    const double sx=cx ? double(data.m2_crop[2])+pad_hi : double(data.m2_crop[0])-pad_lo;
                     const double sy=cy ? double(data.m2_crop[3]) : double(data.m2_crop[1]);
                     const double W=inv[2][0]*sx+inv[2][1]*sy+inv[2][2];
                     if (!(W>1.e-6)) { ok=false; continue; }
@@ -502,6 +724,8 @@ M1_GOALD_FRAME = r'''        // ---- Goal D switches 2-4 + jitter direction (409
             uint32_t goald_flags=goald_one_sided==1u ? 4u : goald_one_sided==2u ? 12u : goald_one_sided>=3u ? (raster_true ? 16u : 12u) : 0u;
             goald_true_depth=goald_one_sided>=3u && raster_true;
             if (goald_one_sided>=3u && !raster_true) goald_mode_bits|=1u; // true depth fell back to tight
+            const uint32_t hyb_outline_q=uint32_t(std::lround((std::clamp)(goald_hybrid_outline,.20f,.80f)*100.f));
+            const bool hyb_want=(goald_fill==4u && raster_true && !goald_true_depth && m4g_pp_init && m4g_pp_down && m4g_pp_pull);
             if (goald_history) {
                 auto& s=goald_history_state();
                 const auto& cam=geometry.fine_depth_camera;
@@ -527,7 +751,7 @@ M1_GOALD_FRAME = r'''        // ---- Goal D switches 2-4 + jitter direction (409
                     const bool mv_mode=goald_motion_source!=0u && focus->mv && focus->mv_format!=DXGI_FORMAT_UNKNOWN &&
                         std::isfinite(focus->mv_scale[0]) && std::isfinite(focus->mv_scale[1]);
                     if (goald_motion_source!=0u && !mv_mode) ++goald_mv_fallback_frames;
-                    const uint32_t hist_type=goald_history|(mv_mode ? 16u : 0u)|(goald_motion_source==2u ? 32u : 0u);
+                    const uint32_t hist_type=goald_history|(mv_mode ? 16u : 0u)|(goald_motion_source==2u ? 32u : 0u)|(hyb_want ? (128u|(hyb_outline_q<<8u)) : 0u);
                     const bool same_mode=s.type==hist_type && s.jitter_negative==goald_jitter_negative;
                     if (s.have_previous && !same_mode) goald_hist_permille.store(0u,std::memory_order_relaxed);
                     const bool valid=s.have_previous && same_mode && s.w==m4_columns && s.h==m4_rows &&
@@ -662,6 +886,12 @@ M1_GOALD_FRAME = r'''        // ---- Goal D switches 2-4 + jitter direction (409
                 else goald_mode_bits|=raster_true ? 2u : 4u;  // 2: off because of true depth, 4: no raster PSO
             } else if (goald_fill>0u) // switch 4: mirror background fill inside the fovea crop
                 data.m8_effects[2]=data.m8_effects[3]=goald_fill==1u ? 1.f : .5f;
+            if (goald_fill==4u && goald_hybrid_active) goald_pp_idle_frames=0u;
+            else if ((m4g_pp_down_tex || m4g_pp_pull_tex) && ++goald_pp_idle_frames>=60u) {
+                m4g_pp_down_tex.Reset(); m4g_pp_pull_tex.Reset();
+                goald_pp_w=goald_pp_h=goald_pp_mips=goald_pp_idle_frames=0u;
+                ++goald_pp_generation;
+            }
         }
         // Safety reset: history Off / not running this frame -> the next On starts fresh.
         if (!goald_hist_active && goald_history_state().have_previous) goald_drop_shared();
@@ -706,13 +936,31 @@ def m1_backend(src):
                '            const auto field=m4_depth->GetDesc();\n'
                '            const float fw=float(focus->rect[2]), fh=float(focus->rect[3]);\n',
                M1_FIELD_CHOICE, 'goal D field choice')
+    src = once(src, '        output_width_px=eye_width; output_height_px=eye_height;\n',
+               '        output_width_px=eye_width; output_height_px=eye_height;\n        constants_mapped_=nullptr;\n',
+               'goal D reset mapped constants')
+    src = once(src, '        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture,\n'
+               '            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&m4_depth)))) m4_depth.Reset();\n',
+               '        // Goal D: m4_depth (1024 fallback) is lazily allocated only when 1024 mode runs.\n',
+               'goal D lazy m4_depth')
+    src = once(src, '           m4_condition && m4_vertical && m4_depth) {\n',
+               '           m4_condition && m4_vertical) {\n',
+               'goal D drop eager m4_depth gate')
     src = once(src,
                '            m4_last_w=w4; m4_last_h=h4; m4_fine_w=focus->rect[2]; m4_fine_h=focus->rect[3];\n',
                '            m4_last_w=w4; m4_last_h=h4; m4_fine_w=focus->rect[2]; m4_fine_h=focus->rect[3];\n'
                '            if(m4_hi_active) ++goald_hi_frames;\n',
                'goal D frame counter')
-    src = once(src, '        void* address{};\n        const D3D12_RANGE no_read{0,0};\n',
-               M1_GOALD_FRAME + '        void* address{};\n        const D3D12_RANGE no_read{0,0};\n',
+    src = once(src, '        void* address{};\n        const D3D12_RANGE no_read{0,0};\n'
+               '        if (FAILED(constants->Map(0, &no_read, &address))) return false;\n'
+               '        std::memcpy(address, &data, sizeof(data));\n'
+               '        constants->Unmap(0, nullptr);\n',
+               M1_GOALD_FRAME +
+               '        if (!constants_mapped_) {\n'
+               '            const D3D12_RANGE no_read{0,0};\n'
+               '            if (FAILED(constants->Map(0, &no_read, &constants_mapped_)) || !constants_mapped_) return false;\n'
+               '        }\n'
+               '        std::memcpy(constants_mapped_, &data, sizeof(data));\n',
                'goal D switches 2-4 constants')
     return src
 
@@ -739,28 +987,39 @@ COMPOSITOR_METHODS = r'''    // ---- Goal D switch 1: this slot's t8/u5 descript
         return (s.goald_history || s.goald_jitter_negative || s.goald_one_sided || s.goald_fill) ?
             4096u : s.goald_depth_grid;
     }
-    // u6 follows the shared history texture (slot's previous GPU work has retired).
+    // u6 (depth/MV), u7 (age), u8 (stats buffer) follow the shared history.
     void goald_bind_history(ID3D12Device* device) {
-        if (!m1_.goald_hist_active || !m7_current_uav_.ptr) return;
+        if (!m1_.goald_hist_active || !m7_current_uav_.ptr || !goald_hist_age_uav_.ptr || !goald_hist_stats_uav_.ptr) return;
         auto& s=M1Resources::goald_history_state();
-        if (!s.texture || s.generation==goald_hist_bound_) return;
+        if (!s.texture || !s.age_tex || !s.stats_buf || s.generation==goald_hist_bound_) return;
         D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
         u.Format=DXGI_FORMAT_R32_UINT;
         u.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
-        u.Texture2DArray.ArraySize=s.texture->GetDesc().DepthOrArraySize; // 5, or 9 with MV slices (68_)
+        u.Texture2DArray.ArraySize=s.slices_alloc;
         device->CreateUnorderedAccessView(s.texture.Get(),nullptr,&u,m7_current_uav_);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC ua{};
+        ua.Format=s.age_fmt;
+        ua.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+        ua.Texture2DArray.ArraySize=2;
+        device->CreateUnorderedAccessView(s.age_tex.Get(),nullptr,&ua,goald_hist_age_uav_);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC ub{};
+        ub.Format=DXGI_FORMAT_R32_UINT;
+        ub.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;
+        ub.Buffer.NumElements=64;
+        device->CreateUnorderedAccessView(s.stats_buf.Get(),nullptr,&ub,goald_hist_stats_uav_);
         goald_hist_bound_=s.generation;
     }
     // t9 (retired M6 slot, 62_): this frame's DLSS motion vectors in MV mode, else a NULL view.
-    // The resource stays alive and unchanged through the fine depth lease.
     void goald_bind_motion(ID3D12Device* device) {
         if (!m6_previous_srv_.ptr || !m1_.goald_hist_active) return;
+        if (!m1_.goald_mv_active && goald_mv_null_bound_) return;
         D3D12_SHADER_RESOURCE_VIEW_DESC v{};
         v.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
         v.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         v.Texture2D.MipLevels=1;
         v.Format=m1_.goald_mv_active ? m1_.goald_mv_format : DXGI_FORMAT_R16G16_FLOAT;
         device->CreateShaderResourceView(m1_.goald_mv_active ? m1_.goald_mv_resource : nullptr,&v,m6_previous_srv_);
+        goald_mv_null_bound_=!m1_.goald_mv_active;
     }
     // Fill=4 (Study 93 Tight B+C2+3): bind full-mip pp_pull SRV at t10 ([14]) + per-mip pyramid tables at [17..86].
     void goald_bind_pp(ID3D12Device* device) {
@@ -792,22 +1051,26 @@ COMPOSITOR_METHODS = r'''    // ---- Goal D switch 1: this slot's t8/u5 descript
         for (uint32_t k=0u; k<mips; ++k) {
             auto ds=ns; ds.Texture2D.MostDetailedMip=k; ds.Texture2D.MipLevels=1;
             auto du=nu; du.Texture2D.MipSlice=k;
-            // Down SRV table k ([17 + 3*k]): t8=null, t9=null, t10=pp_down[k]
+            // Down SRV table k ([19 + 3*k]): t8=null, t9=null, t10=pp_down[k]
             device->CreateShaderResourceView(nullptr,&ns,slot(3u*k));
             device->CreateShaderResourceView(nullptr,&ns,slot(3u*k+1u));
             device->CreateShaderResourceView(m1_.m4g_pp_down_tex.Get(),&ds,slot(3u*k+2u));
-            // Down UAV table k ([38 + 2*k]): u5=null, u6=pp_down[k]
-            device->CreateUnorderedAccessView(nullptr,nullptr,&nu,slot(21u+2u*k));
-            device->CreateUnorderedAccessView(m1_.m4g_pp_down_tex.Get(),nullptr,&du,slot(21u+2u*k+1u));
-            // Pull SRV table k ([52 + 3*k]): t8=null, t9=pp_down[k], t10=(k+1<mips ? pp_pull[k+1] : pp_down[k])
-            device->CreateShaderResourceView(nullptr,&ns,slot(35u+3u*k));
-            device->CreateShaderResourceView(m1_.m4g_pp_down_tex.Get(),&ds,slot(35u+3u*k+1u));
+            // Down UAV table k ([49 + 4*k]): u5=null, u6=pp_down[k], u7=null, u8=null
+            device->CreateUnorderedAccessView(nullptr,nullptr,&nu,slot(30u+4u*k));
+            device->CreateUnorderedAccessView(m1_.m4g_pp_down_tex.Get(),nullptr,&du,slot(30u+4u*k+1u));
+            device->CreateUnorderedAccessView(nullptr,nullptr,&nu,slot(30u+4u*k+2u));
+            device->CreateUnorderedAccessView(nullptr,nullptr,&nu,slot(30u+4u*k+3u));
+            // Pull SRV table k ([89 + 3*k]): t8=null, t9=pp_down[k], t10=(k+1<mips ? pp_pull[k+1] : pp_down[k])
+            device->CreateShaderResourceView(nullptr,&ns,slot(70u+3u*k));
+            device->CreateShaderResourceView(m1_.m4g_pp_down_tex.Get(),&ds,slot(70u+3u*k+1u));
             auto cs=ns; cs.Texture2D.MostDetailedMip=(k+1u<mips) ? (k+1u) : k; cs.Texture2D.MipLevels=1;
             ID3D12Resource* c_res=(k+1u<mips) ? m1_.m4g_pp_pull_tex.Get() : m1_.m4g_pp_down_tex.Get();
-            device->CreateShaderResourceView(c_res,&cs,slot(35u+3u*k+2u));
-            // Pull UAV table k ([73 + 2*k]): u5=null, u6=pp_pull[k]
-            device->CreateUnorderedAccessView(nullptr,nullptr,&nu,slot(56u+2u*k));
-            device->CreateUnorderedAccessView(m1_.m4g_pp_pull_tex.Get(),nullptr,&du,slot(56u+2u*k+1u));
+            device->CreateShaderResourceView(c_res,&cs,slot(70u+3u*k+2u));
+            // Pull UAV table k ([119 + 4*k]): u5=null, u6=pp_pull[k], u7=null, u8=null
+            device->CreateUnorderedAccessView(nullptr,nullptr,&nu,slot(100u+4u*k));
+            device->CreateUnorderedAccessView(m1_.m4g_pp_pull_tex.Get(),nullptr,&du,slot(100u+4u*k+1u));
+            device->CreateUnorderedAccessView(nullptr,nullptr,&nu,slot(100u+4u*k+2u));
+            device->CreateUnorderedAccessView(nullptr,nullptr,&nu,slot(100u+4u*k+3u));
         }
         goald_pp_bound_key_=key;
     }
@@ -837,10 +1100,10 @@ COMPOSITOR_METHODS = r'''    // ---- Goal D switch 1: this slot's t8/u5 descript
         cmd->SetComputeRoot32BitConstants(1,sizeof(constants)/4u,&constants,0);
         cmd->SetComputeRootDescriptorTable(0,srv_gpu_start_);
         cmd->SetComputeRootConstantBufferView(4,m1_.constants->GetGPUVirtualAddress());
-        // 1. Init: SourceAtlas (t0) + M4FoveaSoft slice 2 (t8 at [12]) -> pp_down mip 0 (u6 at [38])
+        // 1. Init: SourceAtlas (t0) + M4FoveaSoft slice 2 (t8 at [12]) -> pp_down mip 0 (u6 at [49])
         cmd->SetPipelineState(m1_.m4g_pp_init.Get());
         cmd->SetComputeRootDescriptorTable(7,gpu_slot(12u));
-        cmd->SetComputeRootDescriptorTable(8,gpu_slot(38u));
+        cmd->SetComputeRootDescriptorTable(8,gpu_slot(49u));
         cmd->Dispatch((pw+15u)/16u,(ph+15u)/16u,1);
         sub_bar(pdown,0u,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
@@ -848,8 +1111,8 @@ COMPOSITOR_METHODS = r'''    // ---- Goal D switch 1: this slot's t8/u5 descript
         cmd->SetPipelineState(m1_.m4g_pp_down.Get());
         for (uint32_t k=0u; k+1u<mips; ++k) {
             const uint32_t dw=(std::max)(pw>>(k+1u),1u), dh=(std::max)(ph>>(k+1u),1u);
-            cmd->SetComputeRootDescriptorTable(7,gpu_slot(17u+3u*k));
-            cmd->SetComputeRootDescriptorTable(8,gpu_slot(38u+2u*(k+1u)));
+            cmd->SetComputeRootDescriptorTable(7,gpu_slot(19u+3u*k));
+            cmd->SetComputeRootDescriptorTable(8,gpu_slot(49u+4u*(k+1u)));
             cmd->Dispatch((dw+15u)/16u,(dh+15u)/16u,1);
             sub_bar(pdown,k+1u,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
@@ -859,8 +1122,8 @@ COMPOSITOR_METHODS = r'''    // ---- Goal D switch 1: this slot's t8/u5 descript
         for (int k=int(mips)-1; k>=0; --k) {
             const uint32_t uk=uint32_t(k);
             const uint32_t dw=(std::max)(pw>>uk,1u), dh=(std::max)(ph>>uk,1u);
-            cmd->SetComputeRootDescriptorTable(7,gpu_slot(52u+3u*uk));
-            cmd->SetComputeRootDescriptorTable(8,gpu_slot(73u+2u*uk));
+            cmd->SetComputeRootDescriptorTable(7,gpu_slot(89u+3u*uk));
+            cmd->SetComputeRootDescriptorTable(8,gpu_slot(119u+4u*uk));
             cmd->Dispatch((dw+15u)/16u,(dh+15u)/16u,1);
             sub_bar(ppull,uk,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
@@ -872,30 +1135,14 @@ COMPOSITOR_METHODS = r'''    // ---- Goal D switch 1: this slot's t8/u5 descript
     }
     void goald_copy_counters(ID3D12GraphicsCommandList* cmd) {
         auto& s=M1Resources::goald_history_state();
-        if (!s.texture || !m1_.goald_counter_readback) return;
-        // Own-parity counters are only known cleared when the previous history pass
-        // was submitted (goald_commit_history clears fresh_counters); after a new
-        // texture or any dropped frame skip this readback (review #372 R7).
+        if (!s.stats_buf || !m1_.goald_counter_readback) return;
         if (s.fresh_counters) return;
-        transition(cmd,s.texture.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
-        D3D12_TEXTURE_COPY_LOCATION src{};
-        src.pResource=s.texture.Get();
-        src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        src.SubresourceIndex=4; // counters slice
-        D3D12_TEXTURE_COPY_LOCATION dst{};
-        dst.pResource=m1_.goald_counter_readback.Get();
-        dst.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        dst.PlacedFootprint.Footprint.Format=DXGI_FORMAT_R32_UINT;
-        dst.PlacedFootprint.Footprint.Width=6; // + per-parity sum |MV| (62_)
-        dst.PlacedFootprint.Footprint.Height=1;
-        dst.PlacedFootprint.Footprint.Depth=1;
-        dst.PlacedFootprint.Footprint.RowPitch=256;
-        const D3D12_BOX box{0,0,0,6,1,1};
-        cmd->CopyTextureRegion(&dst,0,0,0,&src,&box);
-        transition(cmd,s.texture.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        m1_.goald_counter_recorded=true; // read back only once this list is submitted
+        transition(cmd,s.stats_buf.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmd->CopyBufferRegion(m1_.goald_counter_readback.Get(),0,s.stats_buf.Get(),0,6u*sizeof(uint32_t));
+        transition(cmd,s.stats_buf.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        m1_.goald_counter_recorded=true;
         m1_.goald_counter_parity=m1_.goald_hist_parity;
-        m1_.goald_counter_epoch=s.epoch; // F4: ignored if a drop happens before it is read
+        m1_.goald_counter_epoch=s.epoch;
         m1_.goald_counter_mv=m1_.goald_mv_active;
     }
     void goald_stamp(ID3D12GraphicsCommandList* cmd, bool timed, uint32_t i) {
@@ -967,7 +1214,15 @@ COMPOSITOR_METHODS = r'''    // ---- Goal D switch 1: this slot's t8/u5 descript
         if (goald_vrs_tier_<1u) reason=1u;                                  // no VRS on this GPU/driver
         else if (!stereo || W<=UINT(4*band) || direct_width!=width_*2u) reason=2u; // Mono / not double-wide
         else if (!m1_.goald_vrs_fovea_ok) reason=3u;                        // no fovea crop this frame
-        else if (FAILED(cmd->QueryInterface(IID_PPV_ARGS(&cl5)))) reason=4u;
+        else {
+            if (goald_vrs_cl5_key_!=cmd) {
+                goald_vrs_cl5_.Reset();
+                if (SUCCEEDED(cmd->QueryInterface(IID_PPV_ARGS(&goald_vrs_cl5_)))) goald_vrs_cl5_key_=cmd;
+                else goald_vrs_cl5_key_=nullptr;
+            }
+            cl5=goald_vrs_cl5_;
+            if (!cl5) reason=4u;
+        }
         if (reason) { report(); return false; }
         effective=rate_index>=4u && !goald_vrs_additional_ ? 3u : rate_index;
         struct Part { D3D12_RECT r; bool fine; };
@@ -1014,8 +1269,7 @@ COMPOSITOR_METHODS = r'''    // ---- Goal D switch 1: this slot's t8/u5 descript
         duo_goald_status().store((1u<<31)|(requested?1u:0u)|(effective?2u:0u)|((reason&15u)<<2),
                                  std::memory_order_relaxed);
         if (effective) {
-            const auto d=m1_.m4_depth_hi->GetDesc();
-            duo_goald_field().store((uint32_t(d.Width)<<16)|(d.Height&0xffffu),std::memory_order_relaxed);
+            duo_goald_field().store((m1_.m4_hi_w<<16)|(m1_.m4_hi_h&0xffffu),std::memory_order_relaxed);
         }
         if (m1_active && m1_.m4_active)
             duo_goald_grid().store((m1_.m4_columns<<16)|(m1_.m4_rows&0xffffu),std::memory_order_relaxed);
@@ -1026,6 +1280,7 @@ COMPOSITOR_METHODS = r'''    // ---- Goal D switch 1: this slot's t8/u5 descript
         duo_goald_still().store(M1Resources::goald_still_permille.load(std::memory_order_relaxed),std::memory_order_relaxed);
         duo_goald_motion().store((1u<<31)|(m1_active && m1_.goald_mv_active ? 1u : 0u),std::memory_order_relaxed);
         duo_goald_hybrid().store((1u<<31)|(m1_active && m1_.goald_hybrid_active ? 1u : 0u)|
+            (((m1_.goald_pp_mips>>3u)&1u)<<1)|
             ((m1_.goald_pp_w&0xfffu)<<4)|((m1_.goald_pp_h&0xfffu)<<16)|((m1_.goald_pp_mips&7u)<<28),std::memory_order_relaxed);
     }
 public:
@@ -1035,6 +1290,7 @@ public:
     uint32_t goald_m4_rows() const { return m1_.m4_rows; }
     ID3D12Resource* goald_m4_field() const { return m1_.m4_field(); }
     bool goald_hybrid_active() const { return m1_.goald_hybrid_active; }
+    bool goald_using_off_raster() const { return m1_.goald_last_off_raster_; }
     uint32_t goald_pp_w() const { return m1_.goald_pp_w; }
     uint32_t goald_pp_mips() const { return m1_.goald_pp_mips; }
 private:
@@ -1042,7 +1298,8 @@ private:
 
 
 def compositor_backend(src):
-    src = once(src, 'hd.NumDescriptors = 17;', 'hd.NumDescriptors = 87;', 'goal D Fill=4 pyramid heap size')
+    src = once(src, 'm4_output_range.NumDescriptors=2;', 'm4_output_range.NumDescriptors=4;', 'goal D expand m4 UAV range')
+    src = once(src, 'hd.NumDescriptors = 17;', 'hd.NumDescriptors = 159;', 'goal D Fill=4 pyramid heap size')
     src = once(src, '        const auto fovea_sample_state=sample_state;\n',
                '        const auto fovea_sample_state=(m1_active && m1_.goald_hybrid_active)\n'
                '            ? D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE : sample_state;\n',
@@ -1137,16 +1394,19 @@ def compositor_backend(src):
                '        timing_pending_ = false;\n        goald_m4_pending_ = false; goald_stage_pending_ = 0u;\n    }\n', 'goal D timing consumed')
     src = once(src, 'q.Count = 2;', 'q.Count = 8;', 'goal D query count')
     src = once(src, 'cmd->SetPipelineState(m1_active ? m1_.raster.Get() : native_pipeline_.Get());',
-               'cmd->SetPipelineState(m1_active ? ((m1_.goald_true_depth || m1_.goald_halo_bg || m1_.goald_fast_raster_on || m1_.goald_raster_variant_on) ? m1_.m4g_raster.Get() : m1_.raster.Get()) : native_pipeline_.Get());',
+               'const bool goald_any=m1_.goald_true_depth || m1_.goald_halo_bg || m1_.goald_fast_raster_on || m1_.goald_raster_variant_on;\n'
+               '        const bool goald_off_lean=goald_any && m1_.m4g_raster_off && !m1_.goald_true_depth && !m1_.goald_halo_bg && settings.goald_fill==0u && (constants.sharpen_flags&8u)==0u && constants.diagnostic==0u && constants.border==0u && settings.m21_depth_debug==0u;\n'
+               '        m1_.goald_last_off_raster_=m1_active && goald_off_lean;\n'
+               '        cmd->SetPipelineState(m1_active ? (goald_off_lean ? m1_.m4g_raster_off.Get() : (goald_any ? m1_.m4g_raster.Get() : m1_.raster.Get())) : native_pipeline_.Get());',
                'goal D raster PSO')
     src = once(src, 'buffer.Width = sizeof(UINT64) * 2;', 'buffer.Width = sizeof(UINT64) * 8;', 'goal D readback size')
     # Stage stamps: 4 after the B40 Mono composite, 5 compute end / raster start, 6 raster end.
     src = once(src, '        if (b40_active) dispatch_b40(cmd,constants,true);\n        if (m1_active && m1_.rows) {\n',
                '        if (b40_active) dispatch_b40(cmd,constants,true);\n        goald_stamp(cmd,timed,4u); // stage: B40 end\n'
                '        if (m1_active && m1_.rows) {\n', 'goal D stage stamp 4')
-    src = once(src, '        cmd->SetGraphicsRootSignature(root_.Get());\n        cmd->SetPipelineState(m1_active ? ((m1_.goald_true_depth',
+    src = once(src, '        cmd->SetGraphicsRootSignature(root_.Get());\n        const bool goald_any=',
                '        goald_stamp(cmd,timed,5u); // stage: compute end, raster start\n'
-               '        cmd->SetGraphicsRootSignature(root_.Get());\n        cmd->SetPipelineState(m1_active ? ((m1_.goald_true_depth',
+               '        cmd->SetGraphicsRootSignature(root_.Get());\n        const bool goald_any=',
                'goal D stage stamp 5')
     src = once(src,
                '            cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);\n'
@@ -1182,10 +1442,21 @@ def compositor_backend(src):
                '        m7_current_uav_=desc_cpu;\n',
                '        desc_cpu.ptr+=srv_descriptor_increment_; // [16] u6 new history\n'
                '        m7_current_uav_=desc_cpu; goald_hist_bound_=0u;\n'
-               '        goald_pp_desc_cpu_=desc_cpu;\n'
-               '        goald_pp_desc_cpu_.ptr+=srv_descriptor_increment_; // [17..86] Fill=4 push-pull tables\n'
-               '        goald_pp_bound_key_=0u;\n',
+               '        goald_mv_null_bound_=false; goald_vrs_cl5_key_=nullptr; goald_vrs_cl5_.Reset();\n',
                'goal D u6 descriptor')
+    src = once(src,
+               '        device->CreateUnorderedAccessView(nullptr,nullptr,&unused_history_uav,desc_cpu);\n',
+               '        device->CreateUnorderedAccessView(nullptr,nullptr,&unused_history_uav,desc_cpu);\n'
+               '        desc_cpu.ptr+=srv_descriptor_increment_; // [17] u7 history age\n'
+               '        goald_hist_age_uav_=desc_cpu;\n'
+               '        device->CreateUnorderedAccessView(nullptr,nullptr,&unused_history_uav,desc_cpu);\n'
+               '        desc_cpu.ptr+=srv_descriptor_increment_; // [18] u8 history stats\n'
+               '        goald_hist_stats_uav_=desc_cpu;\n'
+               '        device->CreateUnorderedAccessView(nullptr,nullptr,&unused_history_uav,desc_cpu);\n'
+               '        goald_pp_desc_cpu_=desc_cpu;\n'
+               '        goald_pp_desc_cpu_.ptr+=srv_descriptor_increment_; // [19..158] Fill=4 push-pull tables\n'
+               '        goald_pp_bound_key_=0u;\n',
+               'goal D u7/u8 and pp descriptors')
     src = once(src, '    void update_timing(bool timed, bool direct_xr) {', COMPOSITOR_METHODS, 'goal D methods')
     # Switch 2 (review #372 R1/R2): the history record is committed only when the XR
     # caller reports the recorded list as submitted (note_fine_depth_enqueued); every
@@ -1227,10 +1498,13 @@ def compositor_backend(src):
                '    D3D12_CPU_DESCRIPTOR_HANDLE m2_fovea_srv_{}, m6_previous_srv_{}, m7_current_srv_{}, m7_current_uav_{};\n',
                '    D3D12_CPU_DESCRIPTOR_HANDLE m2_fovea_srv_{}, m6_previous_srv_{}, m7_current_srv_{}, m7_current_uav_{};\n'
                '    D3D12_CPU_DESCRIPTOR_HANDLE goald_m4_srv_cpu_{}, goald_m4_uav_cpu_{}, goald_pp_desc_cpu_{};\n'
+               '    D3D12_CPU_DESCRIPTOR_HANDLE goald_hist_age_uav_{}, goald_hist_stats_uav_{};\n'
                '    D3D12_SHADER_RESOURCE_VIEW_DESC goald_srv_desc_{};\n'
                '    D3D12_UNORDERED_ACCESS_VIEW_DESC goald_uav_desc_{};\n'
                '    uint32_t goald_bound_key_{}, goald_hist_bound_{}, goald_pp_bound_key_{};\n'
-               '    bool goald_m4_timed_{}, goald_m4_pending_{};\n'
+               '    bool goald_m4_timed_{}, goald_m4_pending_{}, goald_mv_null_bound_{};\n'
+               '    ID3D12GraphicsCommandList* goald_vrs_cl5_key_{};\n'
+               '    ComPtr<ID3D12GraphicsCommandList5> goald_vrs_cl5_;\n'
                '    uint32_t goald_stage_mask_{}, goald_stage_pending_{}; // stamped indices; 0x100 = stereo frame\n'
                '    uint32_t goald_vrs_caps_{}, goald_vrs_tier_{}; bool goald_vrs_additional_{}; // 65_ VRS caps (queried once)\n',
                'goal D compositor state')
@@ -1424,7 +1698,7 @@ GOALD_MENU = r'''                    m_duo_m8_far_m->draw("Depth transition ends
                         const uint32_t ghyb=uevr::duoview::duo_goald_hybrid().load(std::memory_order_relaxed);
                         if ((ghyb>>31) && (ghyb&1u))
                             ImGui::TextWrapped("Tight B+C hybrid: ACTIVE (push-pull pyramid %ux%u, %u mips).",
-                                (ghyb>>4)&0xfffu, (ghyb>>16)&0xfffu, (ghyb>>28)&7u);
+                                (ghyb>>4)&0xfffu, (ghyb>>16)&0xfffu, ((ghyb>>28)&7u)|(((ghyb>>1u)&1u)<<3u));
                     }
                     m_duo_goald_fast_raster->draw("5. Fast stereo raster (skips a depth read that is discarded inside the fovea; needs the 4096 grid; compare GPU stages raster ms)");
                     ImGui::TextWrapped("6. Raster cost test (compare GPU stages raster ms; edges on weapon / fences):");
@@ -1566,7 +1840,7 @@ GOALD_LOG = r'''                                                    uevr::duovie
                                                         const uint32_t ghyb=uevr::duoview::duo_goald_hybrid().load();
                                                         if ((ghyb>>31) && (ghyb&1u))
                                                             SPDLOG_INFO("[DuoView][GoalD] hybrid active=1 pp={}x{} mips={}",
-                                                                (ghyb>>4)&0xfffu, (ghyb>>16)&0xfffu, (ghyb>>28)&7u);
+                                                                (ghyb>>4)&0xfffu, (ghyb>>16)&0xfffu, ((ghyb>>28)&7u)|(((ghyb>>1u)&1u)<<3u));
                                                     }
                                                 }
 '''
@@ -1591,6 +1865,23 @@ GOALD_CALLER_MV = r'''                                            // Goal D (62_
 
 
 def component(src):
+    src = once(src,
+               '                                            stereo_geometry=uevr::duoview::stereo::make_geometry(packet_frame->projection,eyes,\n'
+               '                                                scale,mono_distance ? 0.0 : packet_frame->config.settings.stereo_strength);\n',
+               '                                            stereo_geometry=uevr::duoview::stereo::make_geometry(packet_frame->projection,eyes,\n'
+               '                                                scale,mono_distance ? 0.0 : packet_frame->config.settings.stereo_strength);\n'
+               '                                            if (stereo_geometry) {\n'
+               '                                                const auto rq=vr->get_rotation_offset();\n'
+               '                                                const auto orig=vr->get_standing_origin();\n'
+               '                                                const auto g=vr->get_xyz_head_movement_gains();\n'
+               '                                                const bool hv=(packet->duoview_view_location.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT)!=0;\n'
+               '                                                const auto& hp=packet->duoview_view_location.pose.position;\n'
+               '                                                uevr::duoview::stereo::scale_fine_depth_camera(\n'
+               '                                                    stereo_geometry->fine_depth_camera,\n'
+               '                                                    {rq.x,rq.y,rq.z,rq.w},{orig.x,orig.y,orig.z},{g.x,g.y,g.z},\n'
+               '                                                    hv ? std::array<float,3>{hp.x,hp.y,hp.z} : stereo_geometry->fine_depth_camera.position,hv);\n'
+               '                                            }\n',
+               'goal D XYZ head-scaling camera alignment')
     src = once(src, '                                            if (snapshot && m25_fine && (config.settings.m25_fine_mode==1u || pair.first==snapshot)) {\n',
                GOALD_CALLER_MV, 'goal D MV request')
     src = once(src, '                                                    focus->jitter_uv,focus,config.settings.m25_fine_mode==1u ? 1.f : depths.m24_fine_weight()};\n',
@@ -1603,6 +1894,35 @@ def component(src):
                'goal D MV into fine depth')
     src = once(src, '                                                    uevr::duoview::dx12::M1Resources::m4_fine_h.load());\n',
                GOALD_LOG, 'goal D log line')
+    src = once(src,
+               '                                        if (packet_frame->config.settings.synthetic_stereo) {\n'
+               '                                            const auto m21=uevr::quadview::ngx::PeripheryDepth::self().m21_stats();\n'
+               '                                            const auto depth_age=uevr::quadview::ngx::PeripheryDepth::self().stats().used_age_us;\n'
+               '                                            SPDLOG_INFO_EVERY_N_SEC(2,"[DuoView][M2.1] stereo={} coarse={} fine={} strength={:.2f} age_us={} pair={}/{} reject={} gap_us={} alloc={} realloc={} full={} poolMiB={:.1f} jitter_fix={}",\n'
+               '                                                stereo_output,compositor.last_stereo_depth(),\n'
+               '                                                compositor.last_stereo_fovea_depth(),packet_frame->config.settings.stereo_strength,\n'
+               '                                                depth_age,m21.pairs,m21.pair_misses,m21.pair_reason,m21.pair_gap_us,\n'
+               '                                                m21.allocations,m21.reallocations,m21.pool_full,\n'
+               '                                                double(m21.pool_bytes)/1048576.0,\n'
+               '                                                packet_frame->config.settings.m21_jitter_correct);\n'
+               '                                        }\n',
+               '                                        if (packet_frame->config.settings.synthetic_stereo) {\n'
+               '                                            static std::atomic<int64_t> next_m21_log_ms{0};\n'
+               '                                            const int64_t m21_now_ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();\n'
+               '                                            int64_t m21_exp=next_m21_log_ms.load(std::memory_order_relaxed);\n'
+               '                                            if (m21_now_ms>=m21_exp && next_m21_log_ms.compare_exchange_strong(m21_exp,m21_now_ms+2000)) {\n'
+               '                                                const auto m21=uevr::quadview::ngx::PeripheryDepth::self().m21_stats();\n'
+               '                                                const auto depth_age=uevr::quadview::ngx::PeripheryDepth::self().last_used_age_us();\n'
+               '                                                SPDLOG_INFO("[DuoView][M2.1] stereo={} coarse={} fine={} strength={:.2f} age_us={} pair={}/{} reject={} gap_us={} alloc={} realloc={} full={} poolMiB={:.1f} jitter_fix={}",\n'
+               '                                                    stereo_output,compositor.last_stereo_depth(),\n'
+               '                                                    compositor.last_stereo_fovea_depth(),packet_frame->config.settings.stereo_strength,\n'
+               '                                                    depth_age,m21.pairs,m21.pair_misses,m21.pair_reason,m21.pair_gap_us,\n'
+               '                                                    m21.allocations,m21.reallocations,m21.pool_full,\n'
+               '                                                    double(m21.pool_bytes)/1048576.0,\n'
+               '                                                    packet_frame->config.settings.m21_jitter_correct);\n'
+               '                                            }\n'
+               '                                        }\n',
+               'goal D 2s-gated M2.1 stats')
     return once(src,
                 '                            if (compositor_fault) {\n'
                 '                                vr->duoview_abort("Validated Native Stereo Fix pair failed DuoView composition");\n',
@@ -1620,6 +1940,7 @@ NGX_SLOT_MEMBERS = r'''    ComPtr<ID3D12CommandQueue> duoview_producer_queue;
     // Goal D: GPU timestamps around this slot's depth (+MV) copies on the game list;
     // read only after the slot's producer fence completed (slot reuse).
     uint32_t goald_ts_index{~0u};
+    uint32_t mv_idle_uses{};
     bool goald_ts_pending{};
 };
 '''
@@ -1637,7 +1958,9 @@ public:
     static constexpr uint32_t goald_ts_slots = 32;
     ComPtr<ID3D12QueryHeap> goald_ts_heap_;
     ComPtr<ID3D12Resource> goald_ts_readback_;
-    uint32_t goald_ts_next_{};
+    uint32_t goald_ts_in_use_mask_{};
+    std::atomic<void*> reset_fast_target_{nullptr};
+    uint64_t last_used_age_us() const { return last_used_age_us_.load(std::memory_order_relaxed); }
     bool goald_ts_ready(ID3D12Device* dev) {
         if (goald_ts_heap_ && goald_ts_readback_) return true;
         if (goald_ts_heap_ || goald_ts_readback_) return false; // a failed creation is not retried
@@ -1676,7 +1999,11 @@ public:
     void goald_capture_mv(ID3D12GraphicsCommandList* cmd, const NgxParameters* p, DepthSnapshot& slot, bool fine,
                           uint32_t in_w, uint32_t in_h, const D3D12_RESOURCE_DESC& depth_desc, ID3D12Device* dev) {
         slot.mv_valid=false; slot.mv_source_reference.Reset();
-        if (!fine || !goald_mv_request.load(std::memory_order_relaxed)) return;
+        if (!fine || !goald_mv_request.load(std::memory_order_relaxed)) {
+            if (slot.mv_texture && ++slot.mv_idle_uses>=120u) { slot.mv_texture.Reset(); slot.mv_idle_uses=0u; }
+            return;
+        }
+        slot.mv_idle_uses=0u;
         const auto fail=[](uint32_t r) { goald_mv_reason.store(r,std::memory_order_relaxed); ++goald_mv_fails; };
         auto* mv=ngx_resource(p,"MotionVectors");
         if (!mv) { fail(1u); return; }
@@ -1743,7 +2070,11 @@ NGX_COPY_BEFORE = r'''        // Goal D: time this slot's copies (previous resul
         goald_read_copy_time(*slot);
         const bool goald_timed=goald_copy_timing.load(std::memory_order_relaxed) &&
             cmd->GetType()!=D3D12_COMMAND_LIST_TYPE_COPY && goald_ts_ready(dev.Get());
-        if (goald_timed && slot->goald_ts_index==~0u && goald_ts_next_<goald_ts_slots) slot->goald_ts_index=goald_ts_next_++;
+        if (goald_timed && slot->goald_ts_index==~0u) {
+            for (uint32_t ti=0; ti<goald_ts_slots; ++ti) {
+                if ((goald_ts_in_use_mask_&(1u<<ti))==0u) { goald_ts_in_use_mask_|=(1u<<ti); slot->goald_ts_index=ti; break; }
+            }
+        }
         const bool goald_stamp=goald_timed && slot->goald_ts_index<goald_ts_slots;
         if (goald_stamp) cmd->EndQuery(goald_ts_heap_.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2u*slot->goald_ts_index);
         // Plane 0 (depth) only; subresource 0 is the depth plane for every accepted format.
@@ -1774,6 +2105,40 @@ def ngx_depth(src):
                '                if (SUCCEEDED(queue->GetTimestampFrequency(&goald_f))) goald_copy_frequency.store(goald_f,std::memory_order_relaxed);\n'
                '            }\n',
                'goal D copy timestamp frequency')
+    src = once(src, '        pool_.clear();\n', '        pool_.clear();\n        goald_ts_in_use_mask_=0u;\n', 'goal D reset ts mask')
+    src = once(src,
+               '            if(depth_slot_reusable(slot->pending,slot->submitted,done,\n'
+               '                    slot->producer_fence_value,slot.use_count())) it=pool_.erase(it);\n',
+               '            if(depth_slot_reusable(slot->pending,slot->submitted,done,\n'
+               '                    slot->producer_fence_value,slot.use_count())) {\n'
+               '                if (slot->goald_ts_index<goald_ts_slots) goald_ts_in_use_mask_&=~(1u<<slot->goald_ts_index);\n'
+               '                it=pool_.erase(it);\n'
+               '            }\n',
+               'goal D recycle ts bit on prune')
+    src = once(src, '        next_install_retry_ = now + std::chrono::seconds(1);\n',
+               '        bool any_e=false, any_c=false, any_r=false;\n'
+               '        for (bool b : eval_ok_) any_e|=b;\n'
+               '        for (bool b : create_ok_) any_c|=b;\n'
+               '        for (bool b : release_ok_) any_r|=b;\n'
+               '        next_install_retry_ = now + std::chrono::seconds((any_e && any_c && any_r) ? 60 : 1);\n',
+               'goal D reduce loader-lock retries')
+    src = once(src,
+               '    bool install_reset(ID3D12GraphicsCommandList* cmd) {\n'
+               '        std::scoped_lock install_lock(reset_install_mutex_);\n'
+               '        auto** table=*reinterpret_cast<void***>(cmd);\n'
+               '        if (!table || !table[10]) return false;\n',
+               '    bool install_reset(ID3D12GraphicsCommandList* cmd) {\n'
+               '        auto** table=*reinterpret_cast<void***>(cmd);\n'
+               '        if (!table || !table[10]) return false;\n'
+               '        if (reset_fast_target_.load(std::memory_order_acquire)==table[10]) return true;\n'
+               '        std::scoped_lock install_lock(reset_install_mutex_);\n',
+               'goal D lock-free install_reset fast path')
+    src = once(src, '            if(reset_ok_[i] && resets_[i].target()==reinterpret_cast<uint8_t*>(table[10])) return true;\n',
+               '            if(reset_ok_[i] && resets_[i].target()==reinterpret_cast<uint8_t*>(table[10])) { reset_fast_target_.store(table[10],std::memory_order_release); return true; }\n',
+               'goal D store reset_fast_target existing')
+    src = once(src, '            reset_ok_[i]=true; return true;\n',
+               '            reset_ok_[i]=true; reset_fast_target_.store(table[10],std::memory_order_release); return true;\n',
+               'goal D store reset_fast_target new')
     if '#include <cstring>' not in src:
         src = once(src, '#include <atomic>\n', '#include <atomic>\n#include <cstring>\n', 'goal D cstring include')
     return src

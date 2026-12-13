@@ -110,7 +110,7 @@ BLOCK = r'''    // ---- Goal D switch 1: fovea depth grid 1024 / 4096 (WARP acti
         const uint64_t hi_frames=uevr::duoview::dx12::M1Resources::goald_hi_frames.load()-hi_before;
         if (!hi_frames) throw std::runtime_error("GoalD: activation counter did not move");
         const auto fd=a->goald_m4_field()->GetDesc();
-        if (fd.Width<GW || fd.Height<GH || fd.DepthOrArraySize!=3)
+        if (fd.Width<GW || fd.Height<GH || fd.DepthOrArraySize!=1)
             throw std::runtime_error("GoalD: unexpected 4096 field allocation");
         const auto on_row=gd_field_row(GH/2u,GW);
 
@@ -551,8 +551,40 @@ HYBRID_BLOCK = r'''    // ---- Goal D Fill=4 (Study 93 #6 Tight B+C2+3): WARP ac
         const auto ghb_saved_fine=m21_fine_depth;
         const auto ghb_saved_settings=frame.config.settings;
         const auto ghb_saved_k=m1_geometry.k;
-        m1_geometry.k={.06f,-.06f};
+        m1_geometry.k={-.06f,.06f};
         constexpr UINT HW=256u, HH=144u;
+        auto ghb_upload_tex=[&](UINT tw, UINT th, auto rgb_at) {
+            const auto d=texture(tw,th,DXGI_FORMAT_B8G8R8A8_UNORM,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+            auto tex=resource(g.device.Get(),d,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST);
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{}; UINT64 nb{};
+            g.device->GetCopyableFootprints(&d,0,1,0,&fp,nullptr,nullptr,&nb);
+            auto up=resource(g.device.Get(),buffer(nb),D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
+            void* m{}; check(up->Map(0,&no_reads,&m));
+            for (UINT y=0;y<th;++y) {
+                auto* r=reinterpret_cast<uint8_t*>(m)+y*fp.Footprint.RowPitch;
+                for (UINT x=0;x<tw;++x) {
+                    const auto c=rgb_at(x,y);
+                    r[4*x+0]=c[2]; r[4*x+1]=c[1]; r[4*x+2]=c[0]; r[4*x+3]=255;
+                }
+            }
+            up->Unmap(0,nullptr);
+            D3D12_TEXTURE_COPY_LOCATION from{up.Get(),D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT}; from.PlacedFootprint=fp;
+            D3D12_TEXTURE_COPY_LOCATION to{tex.Get(),D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,{0}};
+            g.cmd->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+            transition(g.cmd.Get(),tex.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_RENDER_TARGET);
+            g.submit_and_wait();
+            keep.push_back(up); keep.push_back(tex);
+            return tex;
+        };
+        const auto ghb_saved_primary=primary;
+        auto ghb_tex_primary=ghb_upload_tex(32u,32u,[](UINT x,UINT y)->std::array<uint8_t,3>{
+            const UINT edge=14u+y/4u;
+            if (x>=edge && x<edge+6u && y>=4u && y<28u) return {240,20,20};
+            const uint8_t g_stripe=(y%2u) ? 210 : 40;
+            const uint8_t b_bar=(x%2u) ? 220 : 30;
+            return {235,g_stripe,b_bar};
+        });
+        primary=ghb_tex_primary;
         auto ghb_upload=[&](auto value_at) {
             const auto d=texture(HW,HH,DXGI_FORMAT_R32_TYPELESS,D3D12_RESOURCE_FLAG_NONE);
             auto tex=resource(g.device.Get(),d,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST);
@@ -581,7 +613,7 @@ HYBRID_BLOCK = r'''    // ---- Goal D Fill=4 (Study 93 #6 Tight B+C2+3): WARP ac
                 return 1.43f+1.42f*(float(y)/float(HH));
             return 1.f/6.f;
         });
-        auto ghb_far=ghb_upload([](UINT,UINT){ return 1.f/12.f; });
+        auto ghb_far=ghb_upload([](UINT x,UINT y){ return (x==128u || y==72u) ? (1.f/9.f) : (1.f/40.f); });
         frame.config.settings.synthetic_stereo=true;
         frame.config.settings.m2_fovea_depth=true;
         frame.config.settings.m25_fine_mode=1u;
@@ -652,8 +684,121 @@ HYBRID_BLOCK = r'''    // ---- Goal D Fill=4 (Study 93 #6 Tight B+C2+3): WARP ac
             throw std::runtime_error("GoalD Fill=4 hybrid did not activate push-pull pyramid");
         if (ghb_m0_hash==ghb_off_hash || ghb_m3_hash==ghb_off_hash)
             throw std::runtime_error("GoalD Fill=4 hybrid output identical to Off on near foreground");
+        if (ghb_m0_hash==ghb_m3_hash || ghb_m2_hash==ghb_m3_hash ||
+            (ghb_m0_hash==ghb_m1_hash && ghb_m1_hash==ghb_m2_hash))
+            throw std::runtime_error("GoalD Fill=4 tap modes did not differentiate on textured fovea");
         if (ghb_far_off!=ghb_far_hyb)
             throw std::runtime_error("GoalD Fill=4 hybrid altered distant >OFF_M background");
+
+        // Lean Fill=Off PSO parity: compare m4g_raster_off (fast_raster=1, 8/8) vs m1_.raster (fast_raster=0, 8/8).
+        auto ghb_read_stereo=[&]() {
+            transition(g.cmd.Get(),stereo.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            D3D12_TEXTURE_COPY_LOCATION from{stereo.Get(),D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,{0}};
+            D3D12_TEXTURE_COPY_LOCATION to{readback.Get(),D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT}; to.PlacedFootprint=foot;
+            g.cmd->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+            transition(g.cmd.Get(),stereo.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
+            g.submit_and_wait();
+            void* mapped{}; D3D12_RANGE rd{0,static_cast<size_t>(bytes)}; check(readback->Map(0,&rd,&mapped));
+            std::vector<uint8_t> rgb(64u*32u*3u);
+            for (UINT y=0;y<32u;++y) {
+                const auto* row=static_cast<const uint8_t*>(mapped)+y*foot.Footprint.RowPitch;
+                for (UINT x=0;x<64u;++x) {
+                    rgb[(y*64u+x)*3u+0u]=row[x*4u+0u];
+                    rgb[(y*64u+x)*3u+1u]=row[x*4u+1u];
+                    rgb[(y*64u+x)*3u+2u]=row[x*4u+2u];
+                }
+            }
+            readback->Unmap(0,nullptr);
+            return rgb;
+        };
+        auto ghb_max_diff=[](const std::vector<uint8_t>& a_buf, const std::vector<uint8_t>& b_buf) {
+            int md=0;
+            for (size_t idx=0;idx<a_buf.size();++idx)
+                md=(std::max)(md,std::abs(int(a_buf[idx])-int(b_buf[idx])));
+            return md;
+        };
+        m1_depth={ghb_near.Get(),DXGI_FORMAT_R32_FLOAT,{0,0,HW,HH},{},lease};
+        m21_fine_depth={ghb_near.Get(),DXGI_FORMAT_R32_FLOAT,{0,0,HW,HH},{},lease};
+        frame.config.settings.goald_fill=0u;
+        frame.config.settings.sharp_periphery=false;
+        frame.config.settings.diagnostic_view=0u;
+        frame.config.settings.debug_border=false;
+        frame.config.settings.goald_fovea_steps=8u;
+        frame.config.settings.goald_periphery_steps=8u;
+        frame.config.settings.goald_fast_raster=0u;
+        run(*a,false,Route::direct,"GoalD OptPack1: baseline m1_.raster 8/8");
+        const auto off_base_rgb=ghb_read_stereo();
+        const auto off_base_hash=m21_image_hash;
+        frame.config.settings.goald_fast_raster=1u;
+        run(*a,false,Route::direct,"GoalD OptPack1: m4g_raster_off 8/8");
+        if (!a->goald_using_off_raster())
+            throw std::runtime_error("GoalD OptPack1: lean m4g_raster_off PSO was not selected");
+        const int unsharp_max_diff=ghb_max_diff(off_base_rgb,ghb_read_stereo());
+        if (unsharp_max_diff>1)
+            throw std::runtime_error("GoalD OptPack1: m4g_raster_off diverged from baseline m1_.raster (unsharpened)");
+
+        frame.config.settings.m2_unlinked_sharpen=true;
+        frame.config.settings.m2_left_sharpen=5.125f;
+        frame.config.settings.m2_right_sharpen=15.5f;
+        frame.config.settings.sharpen_wide=true;
+        frame.config.settings.m23_wide_unlinked=true;
+        frame.config.settings.m23_left_wide=0.5f;
+        frame.config.settings.m23_right_wide=2.5f;
+        frame.config.settings.m24_distance_fade=true;
+        frame.config.settings.m5_left_max=0.05f;
+        frame.config.settings.m5_right_max=0.05f;
+        frame.config.settings.goald_fast_raster=0u;
+        run(*a,false,Route::direct,"GoalD OptPack1: baseline m1_.raster 8/8 sharpened");
+        const auto sharp_base_rgb=ghb_read_stereo();
+        const auto sharp_base_hash=m21_image_hash;
+        frame.config.settings.goald_fast_raster=1u;
+        run(*a,false,Route::direct,"GoalD OptPack1: m4g_raster_off 8/8 sharpened");
+        if (!a->goald_using_off_raster())
+            throw std::runtime_error("GoalD OptPack1: lean m4g_raster_off PSO was not selected (sharpened)");
+        if (sharp_base_hash==off_base_hash)
+            throw std::runtime_error("GoalD OptPack1: sharpen+wide+fade did not change output");
+        const int sharp_max_diff=ghb_max_diff(sharp_base_rgb,ghb_read_stereo());
+        if (sharp_max_diff>1)
+            throw std::runtime_error("GoalD OptPack1: m4g_raster_off diverged from baseline m1_.raster (sharpened)");
+        std::cout<<"GOALD_OFF_PARITY unsharp_max_diff="<<unsharp_max_diff<<" sharp_max_diff="<<sharp_max_diff<<"\n";
+        frame.config.settings.m2_unlinked_sharpen=false;
+        frame.config.settings.sharpen_wide=false;
+        frame.config.settings.m23_wide_unlinked=false;
+        frame.config.settings.m24_distance_fade=false;
+        frame.config.settings.m5_left_max=.10f;
+        frame.config.settings.m5_right_max=.10f;
+
+        // Odd-size (257x145) push-pull pyramid edge-only background test.
+        constexpr UINT OW=257u, OH=145u;
+        auto ghb_odd_depth=[&]() {
+            const auto d=texture(OW,OH,DXGI_FORMAT_R32_TYPELESS,D3D12_RESOURCE_FLAG_NONE);
+            auto tex=resource(g.device.Get(),d,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST);
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{}; UINT64 nb{};
+            g.device->GetCopyableFootprints(&d,0,1,0,&fp,nullptr,nullptr,&nb);
+            fp.Footprint.Format=DXGI_FORMAT_R32_FLOAT;
+            auto up=resource(g.device.Get(),buffer(nb),D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
+            void* m{}; check(up->Map(0,&no_reads,&m));
+            for (UINT y=0;y<OH;++y) {
+                auto* r=reinterpret_cast<float*>(static_cast<uint8_t*>(m)+y*fp.Footprint.RowPitch);
+                for (UINT x=0;x<OW;++x) r[x]=(x<OW-12u && y<OH-10u) ? 2.5f : (1.f/6.f);
+            }
+            up->Unmap(0,nullptr);
+            D3D12_TEXTURE_COPY_LOCATION from{up.Get(),D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT}; from.PlacedFootprint=fp;
+            D3D12_TEXTURE_COPY_LOCATION to{tex.Get(),D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,{0}};
+            g.cmd->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+            transition(g.cmd.Get(),tex.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+            g.submit_and_wait();
+            keep.push_back(up); keep.push_back(tex);
+            return tex;
+        }();
+        m1_depth={ghb_odd_depth.Get(),DXGI_FORMAT_R32_FLOAT,{0,0,OW,OH},{},lease};
+        m21_fine_depth={ghb_odd_depth.Get(),DXGI_FORMAT_R32_FLOAT,{0,0,OW,OH},{},lease};
+        frame.config.settings.goald_fill=4u;
+        run(*a,false,Route::direct,"GoalD OptPack1: odd 257x145 push-pull");
+        if (!a->goald_hybrid_active() || a->goald_pp_w()!=257u || a->goald_pp_mips()<8u)
+            throw std::runtime_error("GoalD OptPack1: odd 257x145 push-pull failed");
+
+        primary=ghb_saved_primary;
         frame.config.settings=ghb_saved_settings;
         m1_depth=ghb_saved_depth;
         m21_fine_depth=ghb_saved_fine;

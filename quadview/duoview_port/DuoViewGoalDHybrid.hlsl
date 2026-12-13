@@ -47,13 +47,26 @@ void CSGoalDPPDown(uint3 id : SV_DispatchThreadID) {
     GDPPOut.GetDimensions(dstW, dstH);
     GDPP.GetDimensions(srcW, srcH);
     if (id.x >= dstW || id.y >= dstH) return;
-    const int2 p = int2(id.xy) * 2;
-    const int2 hi = max(int2(srcW, srcH) - 1, int2(0, 0));
-    float4 sum = GDPP.Load(int3(clamp(p + int2(0, 0), int2(0, 0), hi), 0));
-    sum += GDPP.Load(int3(clamp(p + int2(1, 0), int2(0, 0), hi), 0));
-    sum += GDPP.Load(int3(clamp(p + int2(0, 1), int2(0, 0), hi), 0));
-    sum += GDPP.Load(int3(clamp(p + int2(1, 1), int2(0, 0), hi), 0));
-    GDPPOut[id.xy] = 0.25 * sum;
+    const float sx0 = float(id.x) * float(srcW) / float(dstW);
+    const float sx1 = float(id.x + 1u) * float(srcW) / float(dstW);
+    const float sy0 = float(id.y) * float(srcH) / float(dstH);
+    const float sy1 = float(id.y + 1u) * float(srcH) / float(dstH);
+    const int ix0 = int(floor(sx0));
+    const int ix1 = min(int(ceil(sx1)) - 1, int(srcW) - 1);
+    const int iy0 = int(floor(sy0));
+    const int iy1 = min(int(ceil(sy1)) - 1, int(srcH) - 1);
+    float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+    float wSum = 0.0;
+    for (int y = iy0; y <= iy1; ++y) {
+        const float wy = max(min(float(y + 1), sy1) - max(float(y), sy0), 0.0);
+        for (int x = ix0; x <= ix1; ++x) {
+            const float wx = max(min(float(x + 1), sx1) - max(float(x), sx0), 0.0);
+            const float w = wx * wy;
+            sum += GDPP.Load(int3(x, y, 0)) * w;
+            wSum += w;
+        }
+    }
+    GDPPOut[id.xy] = wSum > 1.e-6 ? (sum / wSum) : float4(0.0, 0.0, 0.0, 0.0);
 }
 
 [numthreads(16,16,1)]
@@ -64,16 +77,23 @@ void CSGoalDPPPull(uint3 id : SV_DispatchThreadID) {
     if (id.x >= dstW || id.y >= dstH) return;
     const float4 fine = GDPPFine.Load(int3(id.xy, 0));
     const float a = saturate(fine.a);
-    const float3 fineRgb = a > 1.e-5 ? (fine.rgb / a) : float3(0.0, 0.0, 0.0);
-    // Top coarsest mip binds pp_down[top] to both t9 and t10 -> coarse dims == dst dims.
+    const uint pw0 = clamp(M4Grid.x > 1024u ? (M4Grid.x + 1u) / 2u : M4Grid.x, 16u, 1024u);
+    const uint ph0 = clamp(M4Grid.y > 1024u ? (M4Grid.y + 1u) / 2u : M4Grid.y, 16u, 1024u);
+    const bool isMip0 = (dstW == pw0 && dstH == ph0);
     [branch] if (coarseW == dstW && coarseH == dstH) {
-        GDPPOut[id.xy] = float4(fineRgb, a);
+        const float3 fineRgb = a > 1.e-5 ? (fine.rgb / a) : float3(0.0, 0.0, 0.0);
+        const float sup = a > 1.e-5 ? 1.0 : 0.0;
+        GDPPOut[id.xy] = isMip0 ? (sup > 0.5 ? float4(fineRgb, a) : float4(0.0, 0.0, 0.0, -1.0)) : float4(fineRgb, sup);
         return;
     }
     const float2 uv = (float2(id.xy) + 0.5) / float2(dstW, dstH);
-    const float3 up = GDPP.SampleLevel(LinearClamp, uv, 0.0).rgb;
-    const float3 outRgb = fineRgb * a + up * (1.0 - a);
-    GDPPOut[id.xy] = float4(outRgb, a);
+    const float4 up = GDPP.SampleLevel(LinearClamp, uv, 0.0);
+    const float wFine = a;
+    const float wUp = (1.0 - a) * saturate(up.a);
+    const float wTot = wFine + wUp;
+    const float3 outRgb = wTot > 1.e-5 ? (fine.rgb + up.rgb * wUp) / wTot : float3(0.0, 0.0, 0.0);
+    if (isMip0) GDPPOut[id.xy] = wTot > 1.e-5 ? float4(outRgb, a) : float4(0.0, 0.0, 0.0, -1.0);
+    else GDPPOut[id.xy] = float4(outRgb, wTot > 1.e-5 ? 1.0 : 0.0);
 }
 
 static const float GD_HYB_DY[6]   = { -0.0444, 0.0444, -0.0889, 0.0889, -0.1389, 0.1389 };
@@ -117,7 +137,8 @@ float GDPow6(float a) {
 }
 
 float3 GDHybridEvalRow(float2 base, float u1s, uint yRow, uint eye, float hbBlend, float3 baseRgb,
-                       float cropW, float cropH) {
+                       float cropW, float cropH, out float outW) {
+    outW = 0.0;
     const float k = M1Eye[eye];
     const float s = (k < 0.0) ? 1.0 : -1.0; // +1 left eye, -1 right eye (bg -> fg direction)
     const float du = cropW / float(max(M4Grid.x, 1u));
@@ -152,7 +173,10 @@ float3 GDHybridEvalRow(float2 base, float u1s, uint yRow, uint eye, float hbBlen
 
     const float uBg = clamp(base.x + k * dBg, M2Crop.x, M2Crop.z);
     const float2 localBg = saturate(float2((uBg - M2Crop.x) / cropW, (base.y - M2Crop.y) / cropH));
-    const float3 cRgb = GDPP.SampleLevel(LinearClamp, localBg, 0.0).rgb;
+    const float4 cS = GDPP.SampleLevel(LinearClamp, localBg, 0.0);
+    [branch] if (cS.a < -0.5) return baseRgb;
+    outW = wGap;
+    const float3 cRgb = cS.rgb;
     const float detailStr = saturate(M7Controls.x);
     const uint tapMode = M7ColorExtent.w; // 0=#6 Hybrid, 1=#5 Vert-First, 2=#4 Left-Only, 3=Cand C blur
     [branch] if (tapMode >= 3u || detailStr <= 0.001) return lerp(baseRgb, cRgb, wGap);
@@ -234,15 +258,15 @@ float3 GDHybridFoveaColor(float2 outputUv, uint eye, float2 sourceUv, float3 bas
     const float2 base = GDHybridBaseUv(outputUv, eye);
     const float cropW = max(M2Crop.z - M2Crop.x, 1.e-6);
     const float cropH = max(M2Crop.w - M2Crop.y, 1.e-6);
-    const float2 localBase = float2((base.x - M2Crop.x) / cropW, (base.y - M2Crop.y) / cropH);
-    [branch] if (any(localBase <= 0.0) || any(localBase >= 1.0)) return baseFoveaRgb;
+    const float2 localSrc = float2((sourceUv.x - M2Crop.x) / cropW, (sourceUv.y - M2Crop.y) / cropH);
+    [branch] if (any(localSrc <= 0.0) || any(localSrc >= 1.0)) return baseFoveaRgb;
 
-    const float edge = min(min(localBase.x, localBase.y), min(1.0 - localBase.x, 1.0 - localBase.y));
+    const float edge = min(min(localSrc.x, localSrc.y), min(1.0 - localSrc.x, 1.0 - localSrc.y));
     const float tEdge = saturate(edge / max(M4Flags.w, 0.0001));
     const float hbBlend = tEdge * tEdge * (3.0 - 2.0 * tEdge);
     [branch] if (hbBlend <= 0.0) return baseFoveaRgb;
 
-    const float ty = clamp(localBase.y * float(M4Grid.y) - 0.5, 0.0, float(M4Grid.y) - 1.0001);
+    const float ty = clamp(localSrc.y * float(M4Grid.y) - 0.5, 0.0, float(M4Grid.y) - 1.0001);
     const uint y0 = uint(floor(ty));
     const uint y1 = min(y0 + 1u, M4Grid.y - 1u);
     const float fy = saturate(ty - float(y0));
@@ -250,19 +274,20 @@ float3 GDHybridFoveaColor(float2 outputUv, uint eye, float2 sourceUv, float3 bas
     const float d0 = GDReadFineRow(sourceUv.x, y0, eye);
     const float d1 = GDReadFineRow(sourceUv.x, y1, eye);
     const float invWu = 1.0 / max(asfloat(M7ColorExtent.z), 1.0);
+    const float hbFar = max(asfloat(M6PreviousRect.w), asfloat(M6PreviousRect.z) * 1.0001 + 1.e-3);
 
-    // Fast path (~97% of fovea): no vertical depth cliff -> reuse M1PullUv root directly!
-    [branch] if (abs(d0 - d1) <= 0.08 * invWu) {
+    float w0 = 0.0, w1 = 0.0;
+    [branch] if (abs(d0 - d1) <= 0.08 * invWu || max(d0, d1) <= 1.0 / hbFar) {
         const uint yn = (fy >= 0.5) ? y1 : y0;
-        return GDHybridEvalRow(base, sourceUv.x, yn, eye, hbBlend, baseFoveaRgb, cropW, cropH);
+        return GDHybridEvalRow(base, sourceUv.x, yn, eye, hbBlend, baseFoveaRgb, cropW, cropH, w0);
     }
 
-    // Slanted silhouette rim (~2-3% of fovea): pure two-row bilateral Y blend (zero depth shelf, zero 1.46-px steps!).
     const float u0 = GDHybridRootRow(base, y0, eye);
     const float u1 = GDHybridRootRow(base, y1, eye);
     const float3 b0 = GDHybridSampleFovea(u0, base.y, cropW, cropH);
     const float3 b1 = GDHybridSampleFovea(u1, base.y, cropW, cropH);
-    const float3 r0 = GDHybridEvalRow(base, u0, y0, eye, hbBlend, b0, cropW, cropH);
-    const float3 r1 = GDHybridEvalRow(base, u1, y1, eye, hbBlend, b1, cropW, cropH);
-    return lerp(r0, r1, fy);
+    const float3 r0 = GDHybridEvalRow(base, u0, y0, eye, hbBlend, b0, cropW, cropH, w0);
+    const float3 r1 = GDHybridEvalRow(base, u1, y1, eye, hbBlend, b1, cropW, cropH, w1);
+    if (w0 <= 0.005 && w1 <= 0.005) return baseFoveaRgb;
+    return lerp(baseFoveaRgb, lerp(r0, r1, fy), hbBlend);
 }

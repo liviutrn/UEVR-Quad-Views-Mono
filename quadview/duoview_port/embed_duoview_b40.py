@@ -76,6 +76,7 @@ def main():
                 ("CSGoalDPPInit","cs_5_0","m4g_pp_init_bytecode","DuoViewNativeCompositeRaster.hlsl",("DUOVIEW_M1_RASTER","DUOVIEW_GOALD_GRID")),
                 ("CSGoalDPPDown","cs_5_0","m4g_pp_down_bytecode","DuoViewNativeCompositeRaster.hlsl",("DUOVIEW_M1_RASTER","DUOVIEW_GOALD_GRID")),
                 ("CSGoalDPPPull","cs_5_0","m4g_pp_pull_bytecode","DuoViewNativeCompositeRaster.hlsl",("DUOVIEW_M1_RASTER","DUOVIEW_GOALD_GRID")),
+                ("PSNativeMainOff","ps_5_0","m4g_raster_off_bytecode","DuoViewNativeCompositeRaster.hlsl",("DUOVIEW_M1_RASTER","DUOVIEW_GOALD_GRID")),
             )
     with tempfile.TemporaryDirectory(prefix="duoview-b40-") as temp:
         for entry,profile,name,source,define in shaders:
