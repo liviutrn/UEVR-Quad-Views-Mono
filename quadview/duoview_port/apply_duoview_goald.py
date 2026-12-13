@@ -93,7 +93,9 @@ def shader_raster(src):
     src = once(src, '        float previousMid=0.0, previousResidual=0.0;\n        bool haveLo=false, haveHi=false;\n',
                '        float previousMid=0.0, previousResidual=0.0;\n        bool haveLo=false, haveHi=false;\n' + steps, 'goal D search steps')
     loop = '        [unroll] for(uint iteration=0u;iteration<8u;++iteration) {\n'
-    return once(src, loop, loop + '#ifdef ' + TAG + '\n            if(iteration>=gsSteps) break;\n#endif\n',
+    target_loop = loop + '            const float mid=0.5*(lo+hi);\n'
+    return once(src, target_loop,
+                loop + '#ifdef ' + TAG + '\n            if(iteration>=gsSteps) break;\n#endif\n            const float mid=0.5*(lo+hi);\n',
                 'goal D search step limit')
 
 
@@ -476,7 +478,7 @@ M1_MEMBERS = r'''    ComPtr<ID3D12Resource> m4_depth;
         const uint32_t need_w=(fw+127u)&~127u, need_h=(fh+127u)&~127u;
         const uint32_t need_slices=mv_slices ? 6u : 2u;
         if (s.device!=device) {
-            s.texture.Reset(); s.age_tex.Reset(); s.stats_buf.Reset();
+            s.texture.Reset(); s.age_tex.Reset(); s.stats_buf.Reset(); s.retired.clear();
             s.w_alloc=s.h_alloc=s.slices_alloc=s.mv_shrink_frames=0u;
             D3D12_FEATURE_DATA_D3D12_OPTIONS opts{};
             s.age_fmt=(SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS,&opts,sizeof(opts))) &&
@@ -739,7 +741,7 @@ M1_GOALD_FRAME = r'''        // ---- Goal D switches 2-4 + jitter direction (409
                     const bool mv_mode=goald_motion_source!=0u && focus->mv && focus->mv_format!=DXGI_FORMAT_UNKNOWN &&
                         std::isfinite(focus->mv_scale[0]) && std::isfinite(focus->mv_scale[1]);
                     if (goald_motion_source!=0u && !mv_mode) ++goald_mv_fallback_frames;
-                    const uint32_t hist_type=goald_history|(mv_mode ? 16u : 0u)|(goald_motion_source==2u ? 32u : 0u)|(hyb_want ? (64u|(hyb_outline_q<<8u)) : 0u);
+                    const uint32_t hist_type=goald_history|(mv_mode ? 16u : 0u)|(goald_motion_source==2u ? 32u : 0u)|(hyb_want ? (128u|(hyb_outline_q<<8u)) : 0u);
                     const bool same_mode=s.type==hist_type && s.jitter_negative==goald_jitter_negative;
                     if (s.have_previous && !same_mode) goald_hist_permille.store(0u,std::memory_order_relaxed);
                     const bool valid=s.have_previous && same_mode && s.w==m4_columns && s.h==m4_rows &&
@@ -924,6 +926,9 @@ def m1_backend(src):
                '            const auto field=m4_depth->GetDesc();\n'
                '            const float fw=float(focus->rect[2]), fh=float(focus->rect[3]);\n',
                M1_FIELD_CHOICE, 'goal D field choice')
+    src = once(src, '        output_width_px=eye_width; output_height_px=eye_height;\n',
+               '        output_width_px=eye_width; output_height_px=eye_height;\n        constants_mapped_=nullptr;\n',
+               'goal D reset mapped constants')
     src = once(src, '        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture,\n'
                '            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&m4_depth)))) m4_depth.Reset();\n',
                '        // Goal D: m4_depth (1024 fallback) is lazily allocated only when 1024 mode runs.\n',
@@ -1825,7 +1830,7 @@ GOALD_LOG = r'''                                                    uevr::duovie
                                                         const uint32_t ghyb=uevr::duoview::duo_goald_hybrid().load();
                                                         if ((ghyb>>31) && (ghyb&1u))
                                                             SPDLOG_INFO("[DuoView][GoalD] hybrid active=1 pp={}x{} mips={}",
-                                                                (ghyb>>4)&0xfffu, (ghyb>>16)&0xfffu, (ghyb>>28)&7u);
+                                                                (ghyb>>4)&0xfffu, (ghyb>>16)&0xfffu, ((ghyb>>28)&7u)|(((ghyb>>1u)&1u)<<3u));
                                                     }
                                                 }
 '''
@@ -2101,9 +2106,10 @@ def ngx_depth(src):
                '            }\n',
                'goal D recycle ts bit on prune')
     src = once(src, '        next_install_retry_ = now + std::chrono::seconds(1);\n',
-               '        const bool any_e=std::any_of(eval_ok_.begin(),eval_ok_.end(),[](bool b){return b;});\n'
-               '        const bool any_c=std::any_of(create_ok_.begin(),create_ok_.end(),[](bool b){return b;});\n'
-               '        const bool any_r=std::any_of(release_ok_.begin(),release_ok_.end(),[](bool b){return b;});\n'
+               '        bool any_e=false, any_c=false, any_r=false;\n'
+               '        for (bool b : eval_ok_) any_e|=b;\n'
+               '        for (bool b : create_ok_) any_c|=b;\n'
+               '        for (bool b : release_ok_) any_r|=b;\n'
                '        next_install_retry_ = now + std::chrono::seconds((any_e && any_c && any_r) ? 60 : 1);\n',
                'goal D reduce loader-lock retries')
     src = once(src,

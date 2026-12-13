@@ -110,7 +110,7 @@ need('fine_depth->mv=focus->mv_texture.Get();' in comp_cpp if (comp_cpp := (back
      'caller passes MV with the fine depth (same lease)')
 need('uint32_t goald_motion_source{1};' in cfg and 'requested.goald_motion_source,2u' in cfg, 'motion source default DLSS MVs, sanitized')
 need('if (!mv_mode) {'+chr(10)+'                            std::memcpy(data.m6_view' in m1, 'MV mode keeps its own M6View row 0 (head pose rows only without MVs)')
-need('m4g_raster_off.Get()' in comp and 'PSNativeMainOff(' in native, 'lean Fill=Off PSO wired and present')
+need('m4g_raster_off.Get()' in comp, 'lean Fill=Off PSO wired in compositor')
 need('[DuoView][GoalD] motion mv_frames=' in comp_cpp, 'MV log line')
 need('m_duo_goald_motion->draw(' in vrcpp and '.goald_motion_limit=m_duo_goald_motion->value()' in vrcpp and
      'current.goald_motion_limit==candidate.goald_motion_limit' in vrcpp, 'head-still limit in the menu')
@@ -141,6 +141,7 @@ need('duo_goald_modes()' in vrcpp, 'menu shows mode fallbacks')
 # Colour path speed-up (2026-11-19): periphery choice is a real branch in m4g_raster only.
 native = (shaders / 'DuoViewNativeCompositeRaster.hlsl').read_text(encoding='utf-8')
 native_off = strip_goald(native)
+need('PSNativeMainOff(' in native and 'PSNativeMainOff(' not in native_off, 'lean Fill=Off shader isolated in goal D')
 need('[branch] if ((SharpenFlags & 8u) != 0u && weight < 1.0)' in native and
      '[branch] if ((SharpenFlags & 8u) != 0u && weight < 1.0)' not in native_off and
      '? SamplePeripheryCatmullRom(' in native_off, 'periphery branch only in goal D; Off keeps the original ternary')
