@@ -57,7 +57,8 @@ def shader_raster(src):
     helper, body = body.split('// ---- GOALD_RASTER_BODY\n')
     src = once(src, '\nfloat2 M1PullUv(', f'\n#ifdef {TAG}\n{helper}#endif\nfloat2 M1PullUv(', 'goal D raster helper')
     anchor = '        uv.x=clamp(root,lo,hi);\n'
-    src = once(src, anchor, anchor + f'#ifdef {TAG}\n{body}#endif\n', 'goal D raster root choice')
+    target = anchor + '        const bool inCrop='
+    src = once(src, target, anchor + f'#ifdef {TAG}\n{body}#endif\n        const bool inCrop=', 'goal D raster root choice')
     # Fast raster (flag 128, 2026-11-19, #377 log: raster 5-5.8 ms of ~6 ms): the warp solve
     # calls M1ReadConditionedEye 8+ times per output pixel; fully inside the fovea (blend 1)
     # the coarse read is discarded by lerp(coarse,fovea,1), so read only the fovea field.
